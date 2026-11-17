@@ -249,20 +249,20 @@ namespace TrickHUD
             return false;
         }
 
-        // Diagnostic build: install only sk_score. The sk_feedback hook is
+        // Diagnostic build: install only sk_feedback. The sk_score hook is
         // deliberately disabled so the two API getters can be tested apart.
-        const bool scoreOk = CreateApiHook(
-            SkateApiModule, "sk_score",
-            reinterpret_cast<void*>(&HookSkScore),
-            reinterpret_cast<void**>(&OriginalSkScore));
+        const bool feedbackOk = CreateApiHook(
+            SkateApiModule, "sk_feedback",
+            reinterpret_cast<void*>(&HookSkFeedback),
+            reinterpret_cast<void**>(&OriginalSkFeedback));
 
-        if (!scoreOk)
+        if (!feedbackOk)
         {
-            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install sk_score hook.\n");
+            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install sk_feedback hook.\n");
             return false;
         }
 
-        OutputDebugStringW(L"[SanAnSkateasTrickHUD] Diagnostic sk_score hook installed.\n");
+        OutputDebugStringW(L"[SanAnSkateasTrickHUD] Diagnostic sk_feedback hook installed.\n");
         return true;
     }
 
@@ -289,7 +289,7 @@ namespace TrickHUD
             SkateSessionActive = false;
 
         data.active = SkateSessionActive && recentlyUpdated;
-        data.valid = HaveLiveScore;
+        data.valid = HaveLiveFeedback;
         data.score = LiveScore;
         data.feedback = LiveFeedback;
 

@@ -115,21 +115,14 @@ namespace TrickHUD
     SkateFeedbackFn OriginalSkFeedback = nullptr;
 
     HMODULE SkateApiModule = nullptr;
-
-    // Each getter owns an independent snapshot and lock. The hooks do not
-    // share session-tracking state, so one callback cannot reset or block
-    // the data collected by the other callback.
-    SRWLOCK ScoreDataLock = SRWLOCK_INIT;
-    SRWLOCK FeedbackDataLock = SRWLOCK_INIT;
-
-    SkSession* ScoreSession = nullptr;
-    SkSession* FeedbackSession = nullptr;
+    SkSession* TrackedSession = nullptr;
+    SRWLOCK SkateDataLock = SRWLOCK_INIT;
     SkScore LiveScore{};
     SkFeedback LiveFeedback{};
     bool HaveLiveScore = false;
     bool HaveLiveFeedback = false;
-    ULONGLONG LastScoreTick = 0;
-    ULONGLONG LastFeedbackTick = 0;
+    bool SkateSessionActive = false;
+    ULONGLONG LastApiDataTick = 0;
 
     // --------------------------------------------------------
     // HUD configuration
@@ -150,25 +143,36 @@ namespace TrickHUD
     // --------------------------------------------------------
     // Runtime API data hooks
     //
-    // Score and feedback are captured independently. No shared session
-    // tracker or shared lock is touched from the API callbacks.
+    // Session state is inferred from the normal score/feedback reads
+    // made by SanAnSkateas while its HUD/update loop is running. We do not
+    // intercept activation, update, suspend or destruction calls.
     // --------------------------------------------------------
+
+    void BeginTrackingSessionIfNeeded(SkSession* session)
+    {
+        if (TrackedSession != session)
+        {
+            TrackedSession = session;
+            LiveScore = SkScore{};
+            LiveFeedback = SkFeedback{};
+            HaveLiveScore = false;
+            HaveLiveFeedback = false;
+        }
+
+        SkateSessionActive = true;
+        LastApiDataTick = GetTickCount64();
+    }
 
     int __cdecl HookSkScore(SkSession* session, SkScore* out)
     {
         const int result = OriginalSkScore ? OriginalSkScore(session, out) : -1;
         if (result >= 0 && out && session)
         {
-            AcquireSRWLockExclusive(&ScoreDataLock);
-            if (ScoreSession != session)
-            {
-                ScoreSession = session;
-                LiveScore = SkScore{};
-            }
+            AcquireSRWLockExclusive(&SkateDataLock);
+            BeginTrackingSessionIfNeeded(session);
             LiveScore = *out;
             HaveLiveScore = true;
-            LastScoreTick = GetTickCount64();
-            ReleaseSRWLockExclusive(&ScoreDataLock);
+            ReleaseSRWLockExclusive(&SkateDataLock);
         }
         return result;
     }
@@ -180,16 +184,11 @@ namespace TrickHUD
             : -1;
         if (result >= 0 && out && session)
         {
-            AcquireSRWLockExclusive(&FeedbackDataLock);
-            if (FeedbackSession != session)
-            {
-                FeedbackSession = session;
-                LiveFeedback = SkFeedback{};
-            }
+            AcquireSRWLockExclusive(&SkateDataLock);
+            BeginTrackingSessionIfNeeded(session);
             LiveFeedback = *out;
             HaveLiveFeedback = true;
-            LastFeedbackTick = GetTickCount64();
-            ReleaseSRWLockExclusive(&FeedbackDataLock);
+            ReleaseSRWLockExclusive(&SkateDataLock);
         }
         return result;
     }
@@ -250,8 +249,9 @@ namespace TrickHUD
             return false;
         }
 
-        // Observe only the two data getters. Their callbacks use independent
-        // locks and snapshots. No hooks are placed on lifecycle/update calls.
+        // Keep the integration deliberately narrow: only observe the two
+        // data getters. No hooks are placed on sk_activate, sk_update*,
+        // sk_step, sk_suspend_input or sk_session_free.
         const bool scoreOk = CreateApiHook(
             SkateApiModule, "sk_score",
             reinterpret_cast<void*>(&HookSkScore),
@@ -268,7 +268,7 @@ namespace TrickHUD
             return false;
         }
 
-        OutputDebugStringW(L"[SanAnSkateasTrickHUD] Independent score/feedback hooks installed.\n");
+        OutputDebugStringW(L"[SanAnSkateasTrickHUD] SanAnSkateas API hooks installed.\n");
         return true;
     }
 
@@ -282,26 +282,24 @@ namespace TrickHUD
 
     bool GetLiveHudData(LiveHudData& data)
     {
+        AcquireSRWLockExclusive(&SkateDataLock);
+
         const ULONGLONG now = GetTickCount64();
-        bool haveScore = false;
-        bool haveFeedback = false;
-        bool scoreRecent = false;
-        bool feedbackRecent = false;
+        const bool recentlyUpdated = LastApiDataTick != 0 &&
+            (now - LastApiDataTick) <= 1200;
 
-        AcquireSRWLockShared(&ScoreDataLock);
-        haveScore = HaveLiveScore;
-        scoreRecent = LastScoreTick != 0 && (now - LastScoreTick) <= 1500;
+        // The original mod stops requesting score/feedback after Stop().
+        // A temporary pause/menu may also stop requests; in that case the
+        // HUD simply hides until SanAnSkateas resumes its normal update loop.
+        if (!recentlyUpdated)
+            SkateSessionActive = false;
+
+        data.active = SkateSessionActive && recentlyUpdated;
+        data.valid = HaveLiveScore && HaveLiveFeedback;
         data.score = LiveScore;
-        ReleaseSRWLockShared(&ScoreDataLock);
-
-        AcquireSRWLockShared(&FeedbackDataLock);
-        haveFeedback = HaveLiveFeedback;
-        feedbackRecent = LastFeedbackTick != 0 && (now - LastFeedbackTick) <= 1500;
         data.feedback = LiveFeedback;
-        ReleaseSRWLockShared(&FeedbackDataLock);
 
-        data.active = scoreRecent && feedbackRecent;
-        data.valid = haveScore && haveFeedback;
+        ReleaseSRWLockExclusive(&SkateDataLock);
         return data.active && data.valid;
     }
 
@@ -1602,12 +1600,15 @@ namespace TrickHUD
 
         LoadTrickNames();
 
-        if (!InstallSkateApiHooks())
-        {
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Continuing without live SanAnSkateas API hooks.\n"
-            );
-        }
+        // DIAGNOSTIC BUILD:
+        // Do not load skate_ffi.dll and do not install any SanAnSkateas API hooks.
+        // This isolates the EndScene/HUD plugin from the skate session API.
+        // Live trick data (and therefore the HUD display) is intentionally unavailable
+        // in this test build. The purpose is only to verify whether board activation
+        // still crashes while this ASI is loaded.
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] Diagnostic mode: all skate_ffi API hooks are disabled.\n"
+        );
 
         if (!InstallEndSceneHook())
         {

@@ -1,0 +1,23 @@
+
+name: Build SanAnSkateasTrickHUD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show repository files
+        run: |
+          Write-Host "Repository checked out successfully."
+          Get-ChildItem -Recurse
+        shell: pwsh

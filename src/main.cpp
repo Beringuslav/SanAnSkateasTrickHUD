@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
+#include <cstdlib>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -182,7 +183,6 @@ namespace TrickHUD
         }
 
         const char* safeText = text ? text : "<null>";
-
         return strcmp(entry.text, safeText) == 0;
     }
 
@@ -307,6 +307,16 @@ namespace TrickHUD
     std::array<std::array<char, CAPTURED_TEXT_SIZE>,
         TRICK_HISTORY_COUNT> CapturedTricks{};
 
+    // Last captured trick popup and its timestamp.
+    char CapturedTrickPopup[CAPTURED_TEXT_SIZE]{};
+    char CapturedTrickQuality[32]{};
+
+    ULONGLONG TrickPopupTime = 0;
+    ULONGLONG TrickQualityTime = 0;
+
+    constexpr ULONGLONG TRICK_POPUP_DURATION_MS = 1200;
+    constexpr ULONGLONG TRICK_QUALITY_DURATION_MS = 1200;
+
     thread_local bool WritingOwnText = false;
 
     bool IsNear(float value, float target, float tolerance)
@@ -328,11 +338,73 @@ namespace TrickHUD
         strncpy_s(destination, destinationSize, source, _TRUNCATE);
     }
 
+    // The original log was recorded at 1920x1080.
+    // Convert incoming font coordinates to that reference space.
+    void GetReferenceCoordinates(
+        float x,
+        float y,
+        float& referenceX,
+        float& referenceY)
+    {
+        referenceX = x;
+        referenceY = y;
+
+        if (!HasLastViewport)
+            return;
+
+        if (LastViewport.Width == 0 || LastViewport.Height == 0)
+            return;
+
+        referenceX =
+            x * 1920.0f / static_cast<float>(LastViewport.Width);
+
+        referenceY =
+            y * 1080.0f / static_cast<float>(LastViewport.Height);
+    }
+
+    bool IsNumericText(const char* text)
+    {
+        if (!text || !*text)
+            return false;
+
+        bool foundDigit = false;
+
+        for (const char* p = text; *p; ++p)
+        {
+            if (*p >= '0' && *p <= '9')
+            {
+                foundDigit = true;
+                continue;
+            }
+
+            if (*p == ',' || *p == '.' || *p == ' ')
+                continue;
+
+            return false;
+        }
+
+        return foundDigit;
+    }
+
+    bool IsPointsPopup(const char* text)
+    {
+        if (!text || text[0] != '+')
+            return false;
+
+        return IsNumericText(text + 1);
+    }
+
     void ResetCapturedHudText()
     {
         CapturedTotalScore[0] = '\0';
         CapturedComboPoints[0] = '\0';
         CapturedMultiplier[0] = '\0';
+
+        CapturedTrickPopup[0] = '\0';
+        CapturedTrickQuality[0] = '\0';
+
+        TrickPopupTime = 0;
+        TrickQualityTime = 0;
 
         for (auto& trick : CapturedTricks)
             trick[0] = '\0';
@@ -343,10 +415,11 @@ namespace TrickHUD
         if (!text || !*text)
             return;
 
-        for (const auto& trick : CapturedTricks)
+        // Avoid adding the same string repeatedly on every rendered frame.
+        if (CapturedTricks[0][0] != '\0' &&
+            strcmp(CapturedTricks[0].data(), text) == 0)
         {
-            if (trick[0] != '\0' && strcmp(trick.data(), text) == 0)
-                return;
+            return;
         }
 
         for (size_t i = TRICK_HISTORY_COUNT - 1; i > 0; --i)
@@ -446,35 +519,103 @@ namespace TrickHUD
         if (!text || !*text)
             return;
 
-        // Total score.
-        if (x >= 570.0f && x <= 640.0f &&
-            (IsNear(y, 107.4f, 5.0f) ||
-                IsNear(y, 129.4f, 5.0f)))
+        float referenceX = 0.0f;
+        float referenceY = 0.0f;
+
+        GetReferenceCoordinates(x, y, referenceX, referenceY);
+
+        // ----------------------------------------------------
+        // Total score:
+        // SCORE: x=1847.679, y=231.429
+        // Value: x=1847.679, y=258.911
+        // ----------------------------------------------------
+
+        if (IsNear(referenceX, 1847.679f, 12.0f))
         {
-            if (_stricmp(text, "SCORE") != 0)
+            if (IsNear(referenceY, 231.429f, 10.0f))
             {
-                CopyCapturedText(
-                    CapturedTotalScore,
-                    sizeof(CapturedTotalScore),
-                    text
-                );
+                if (_stricmp(text, "SCORE") == 0)
+                    return;
             }
-            return;
+
+            if (IsNear(referenceY, 258.911f, 10.0f))
+            {
+                if (IsNumericText(text))
+                {
+                    CopyCapturedText(
+                        CapturedTotalScore,
+                        sizeof(CapturedTotalScore),
+                        text
+                    );
+                }
+
+                return;
+            }
         }
 
-        // Trick feed.
-        if (IsNear(x, 320.0f, 5.0f) &&
-            IsNear(y, 356.0f, 8.0f))
+        // ----------------------------------------------------
+        // Trick feed:
+        // x=960, y=858.214
+        // ----------------------------------------------------
+
+        if (IsNear(referenceX, 960.0f, 12.0f) &&
+            IsNear(referenceY, 858.214f, 12.0f))
         {
             AddCapturedTrick(text);
             return;
         }
 
-        // Combo points and multiplier.
-        if (IsNear(x, 320.0f, 5.0f) &&
-            IsNear(y, 376.0f, 8.0f))
+        // ----------------------------------------------------
+        // Combo points and multiplier:
+        // x=960, y=906.429
+        // ----------------------------------------------------
+
+        if (IsNear(referenceX, 960.0f, 12.0f) &&
+            IsNear(referenceY, 906.429f, 12.0f))
         {
             CaptureComboText(text);
+            return;
+        }
+
+        // ----------------------------------------------------
+        // Trick points popup:
+        // Text format: +44, +55, +83, etc.
+        // The popup is centered around x=960 and animates
+        // vertically, so its y coordinate is not fixed.
+        // ----------------------------------------------------
+
+        if (IsNear(referenceX, 960.0f, 35.0f) &&
+            referenceY >= 550.0f &&
+            referenceY <= 900.0f &&
+            IsPointsPopup(text))
+        {
+            CopyCapturedText(
+                CapturedTrickPopup,
+                sizeof(CapturedTrickPopup),
+                text
+            );
+
+            TrickPopupTime = GetTickCount64();
+            return;
+        }
+
+        // ----------------------------------------------------
+        // Trick quality:
+        // "Clean" appears around x=1020 and animates vertically.
+        // ----------------------------------------------------
+
+        if (IsNear(referenceX, 1021.0f, 24.0f) &&
+            referenceY >= 550.0f &&
+            referenceY <= 900.0f &&
+            _stricmp(text, "Clean") == 0)
+        {
+            CopyCapturedText(
+                CapturedTrickQuality,
+                sizeof(CapturedTrickQuality),
+                text
+            );
+
+            TrickQualityTime = GetTickCount64();
             return;
         }
     }
@@ -562,9 +703,11 @@ namespace TrickHUD
             {
                 XInputModule = module;
                 XInputGetStateProc = getState;
+
                 OutputDebugStringW(
                     L"[SanAnSkateasTrickHUD] XInput initialized.\n"
                 );
+
                 return;
             }
 
@@ -597,6 +740,7 @@ namespace TrickHUD
 
             controller.leftStickHeld =
                 (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
             controller.rightStickHeld =
                 (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
         }
@@ -606,6 +750,7 @@ namespace TrickHUD
     {
         bool held = (GetAsyncKeyState('J') & 0x8000) != 0;
         bool pressed = held && !PreviousJState;
+
         PreviousJState = held;
         return pressed;
     }
@@ -634,6 +779,7 @@ namespace TrickHUD
 
             bool leftHeld =
                 (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
             bool rightHeld =
                 (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
 
@@ -674,12 +820,16 @@ namespace TrickHUD
             if (controller.leftStickPressedAt != 0 &&
                 now - controller.leftStickPressedAt >
                 STICK_COMBO_WINDOW_MS)
+            {
                 controller.leftStickPressedAt = 0;
+            }
 
             if (controller.rightStickPressedAt != 0 &&
                 now - controller.rightStickPressedAt >
                 STICK_COMBO_WINDOW_MS)
+            {
                 controller.rightStickPressedAt = 0;
+            }
         }
 
         return false;
@@ -740,6 +890,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] Game focus regained; input states synchronized.\n"
             );
+
             return;
         }
 
@@ -777,10 +928,12 @@ namespace TrickHUD
             return false;
 
         DWORD length = GetModuleFileNameW(nullptr, output, outputSize);
+
         if (length == 0 || length >= outputSize)
             return false;
 
         wchar_t* lastSlash = wcsrchr(output, L'\\');
+
         if (!lastSlash)
             return false;
 
@@ -803,10 +956,13 @@ namespace TrickHUD
             return false;
 
         FILE* file = nullptr;
+
         if (_wfopen_s(&file, path, L"rb") != 0 || !file)
             return false;
 
-        int width = 0, height = 0, sourceChannels = 0;
+        int width = 0;
+        int height = 0;
+        int sourceChannels = 0;
 
         unsigned char* pixels = stbi_load_from_file(
             file, &width, &height, &sourceChannels, 4
@@ -818,6 +974,7 @@ namespace TrickHUD
         {
             if (pixels)
                 stbi_image_free(pixels);
+
             return false;
         }
 
@@ -877,6 +1034,7 @@ namespace TrickHUD
         }
 
         D3DLOCKED_RECT locked{};
+
         result = texture->LockRect(0, &locked, nullptr, 0);
 
         if (FAILED(result))
@@ -960,6 +1118,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] radardisc.png loading failed.\n"
             );
+
             return false;
         }
 
@@ -1192,12 +1351,15 @@ namespace TrickHUD
         device->SetTextureStageState(
             0, D3DTSS_COLOROP, D3DTOP_SELECTARG1
         );
+
         device->SetTextureStageState(
             0, D3DTSS_COLORARG1, D3DTA_DIFFUSE
         );
+
         device->SetTextureStageState(
             0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1
         );
+
         device->SetTextureStageState(
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
@@ -1297,6 +1459,10 @@ namespace TrickHUD
         float ringCenterX = ringX + RING_SIZE * 0.5f;
         float ringCenterY = ringY + RING_SIZE * 0.5f;
 
+        // ----------------------------------------------------
+        // Multiplier
+        // ----------------------------------------------------
+
         if (CapturedMultiplier[0] != '\0')
         {
             QueueNativeText(
@@ -1312,20 +1478,9 @@ namespace TrickHUD
             );
         }
 
-        if (CapturedComboPoints[0] != '\0')
-        {
-            QueueNativeText(
-                CapturedComboPoints,
-                ringCenterX,
-                ringY + RING_SIZE + 7.0f,
-                viewportWidth,
-                viewportHeight,
-                0.56f,
-                1.10f,
-                { 255, 255, 255, 255 },
-                true
-            );
-        }
+        // ----------------------------------------------------
+        // Total score and SCORE label
+        // ----------------------------------------------------
 
         if (CapturedTotalScore[0] != '\0')
         {
@@ -1353,6 +1508,10 @@ namespace TrickHUD
                 true
             );
         }
+
+        // ----------------------------------------------------
+        // Trick history
+        // ----------------------------------------------------
 
         constexpr float TRICK_LINE_GAP = 19.0f;
         constexpr float TRICK_LIST_GAP = 12.0f;
@@ -1405,6 +1564,69 @@ namespace TrickHUD
 
                 ++visibleIndex;
             }
+        }
+
+        // ----------------------------------------------------
+        // Trick points popup
+        // ----------------------------------------------------
+
+        ULONGLONG now = GetTickCount64();
+
+        if (CapturedTrickPopup[0] != '\0' &&
+            TrickPopupTime != 0 &&
+            now - TrickPopupTime <= TRICK_POPUP_DURATION_MS)
+        {
+            QueueNativeText(
+                CapturedTrickPopup,
+                ringCenterX,
+                ringY + RING_SIZE + 8.0f,
+                viewportWidth,
+                viewportHeight,
+                0.48f,
+                0.92f,
+                { 255, 255, 255, 255 },
+                true
+            );
+        }
+
+        // ----------------------------------------------------
+        // Trick quality
+        // ----------------------------------------------------
+
+        if (CapturedTrickQuality[0] != '\0' &&
+            TrickQualityTime != 0 &&
+            now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
+        {
+            QueueNativeText(
+                CapturedTrickQuality,
+                ringCenterX,
+                ringY + RING_SIZE + 25.0f,
+                viewportWidth,
+                viewportHeight,
+                0.38f,
+                0.78f,
+                { 255, 255, 255, 255 },
+                true
+            );
+        }
+
+        // ----------------------------------------------------
+        // Combo points
+        // ----------------------------------------------------
+
+        if (CapturedComboPoints[0] != '\0')
+        {
+            QueueNativeText(
+                CapturedComboPoints,
+                ringCenterX,
+                ringY + RING_SIZE + 43.0f,
+                viewportWidth,
+                viewportHeight,
+                0.56f,
+                1.10f,
+                { 255, 255, 255, 255 },
+                true
+            );
         }
     }
 
@@ -1494,6 +1716,7 @@ namespace TrickHUD
         device->SetRenderState(
             D3DRS_SRCBLEND, D3DBLEND_SRCALPHA
         );
+
         device->SetRenderState(
             D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA
         );
@@ -1651,6 +1874,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] ProcessCurrentString hook creation failed.\n"
             );
+
             return false;
         }
 
@@ -1663,6 +1887,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] ProcessCurrentString hook activation failed.\n"
             );
+
             return false;
         }
 
@@ -1693,6 +1918,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook creation failed.\n"
             );
+
             return false;
         }
 
@@ -1705,6 +1931,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook activation failed.\n"
             );
+
             return false;
         }
 
@@ -1729,6 +1956,7 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] MinHook initialization failed.\n"
             );
+
             return 1;
         }
 

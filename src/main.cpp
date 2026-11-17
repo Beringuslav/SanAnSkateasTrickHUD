@@ -21,14 +21,6 @@
 
 #pragma comment(lib, "d3d9.lib")
 
-// ============================================================
-// SanAnSkateasTrickHUD
-// Independent ASI plugin for GTA San Andreas 1.0 US (32-bit).
-//
-// Original SanAnSkateas.asi is not modified.
-// No hooks on sk_score or sk_feedback.
-// ============================================================
-
 static_assert(sizeof(void*) == 4,
     "SanAnSkateasTrickHUD must be compiled as a 32-bit plugin.");
 
@@ -41,12 +33,14 @@ namespace TrickHUD
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
     using DrawFontsFunction = void(__cdecl*)();
     using PrintStringFunction = void(__cdecl*)(float, float, const char*);
+    using ProcessCurrentStringFunction =
+        short(__cdecl*)(bool, float, float, const char*);
 
     EndSceneFunction OriginalEndScene = nullptr;
     DrawFontsFunction OriginalDrawFonts = nullptr;
-    PrintStringFunction OriginalPrintString = nullptr;
+    ProcessCurrentStringFunction OriginalProcessCurrentString = nullptr;
 
-    // GTA SA 1.0 US CFont addresses.
+    // GTA SA 1.0 US addresses.
     constexpr DWORD ADDRESS_CFONT_SET_SCALE = 0x719380;
     constexpr DWORD ADDRESS_CFONT_SET_COLOR = 0x719430;
     constexpr DWORD ADDRESS_CFONT_SET_STYLE = 0x719490;
@@ -60,14 +54,12 @@ namespace TrickHUD
     constexpr DWORD ADDRESS_CFONT_SET_ORIENTATION = 0x719610;
     constexpr DWORD ADDRESS_CFONT_GET_STRING_WIDTH = 0x71A0E0;
     constexpr DWORD ADDRESS_CFONT_DRAW_FONTS = 0x71A210;
+    constexpr DWORD ADDRESS_CFONT_PROCESS_CURRENT_STRING = 0x71A220;
     constexpr DWORD ADDRESS_CFONT_PRINT_STRING = 0x71A700;
 
     struct CRGBA
     {
-        unsigned char r;
-        unsigned char g;
-        unsigned char b;
-        unsigned char a;
+        unsigned char r, g, b, a;
     };
 
     using SetScaleFunction = void(__cdecl*)(float, float);
@@ -86,47 +78,96 @@ namespace TrickHUD
     constexpr unsigned char FONT_ALIGN_CENTER = 0;
     constexpr unsigned char FONT_ALIGN_LEFT = 1;
     constexpr unsigned char FONT_ALIGN_RIGHT = 2;
-
     constexpr short FONT_GOTHIC = 0;
 
     SetScaleFunction CFontSetScale =
         reinterpret_cast<SetScaleFunction>(ADDRESS_CFONT_SET_SCALE);
-
     SetColorFunction CFontSetColor =
         reinterpret_cast<SetColorFunction>(ADDRESS_CFONT_SET_COLOR);
-
     SetFontStyleFunction CFontSetFontStyle =
         reinterpret_cast<SetFontStyleFunction>(ADDRESS_CFONT_SET_STYLE);
-
     SetAlphaFadeFunction CFontSetAlphaFade =
         reinterpret_cast<SetAlphaFadeFunction>(ADDRESS_CFONT_SET_ALPHA);
-
     SetDropColorFunction CFontSetDropColor =
         reinterpret_cast<SetDropColorFunction>(ADDRESS_CFONT_SET_DROP_COLOR);
-
     SetDropShadowPositionFunction CFontSetDropShadow =
         reinterpret_cast<SetDropShadowPositionFunction>(ADDRESS_CFONT_SET_SHADOW);
-
     SetEdgeFunction CFontSetEdge =
         reinterpret_cast<SetEdgeFunction>(ADDRESS_CFONT_SET_EDGE);
-
     SetProportionalFunction CFontSetProportional =
         reinterpret_cast<SetProportionalFunction>(ADDRESS_CFONT_SET_PROPORTIONAL);
-
     SetBackgroundFunction CFontSetBackground =
         reinterpret_cast<SetBackgroundFunction>(ADDRESS_CFONT_SET_BACKGROUND);
-
     SetJustifyFunction CFontSetJustify =
         reinterpret_cast<SetJustifyFunction>(ADDRESS_CFONT_SET_JUSTIFY);
-
     SetOrientationFunction CFontSetOrientation =
         reinterpret_cast<SetOrientationFunction>(ADDRESS_CFONT_SET_ORIENTATION);
-
     GetStringWidthFunction CFontGetStringWidth =
         reinterpret_cast<GetStringWidthFunction>(ADDRESS_CFONT_GET_STRING_WIDTH);
-
     PrintStringFunction CFontPrintString =
         reinterpret_cast<PrintStringFunction>(ADDRESS_CFONT_PRINT_STRING);
+
+    // --------------------------------------------------------
+    // Diagnostic log
+    // --------------------------------------------------------
+
+    FILE* DebugLogFile = nullptr;
+    volatile LONG DebugCallCount = 0;
+    constexpr LONG DEBUG_MAX_CALLS = 120;
+
+    void InitializeDebugLog()
+    {
+        wchar_t path[MAX_PATH]{};
+
+        DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH)
+            return;
+
+        wchar_t* slash = wcsrchr(path, L'\\');
+        if (!slash)
+            return;
+
+        *(slash + 1) = L'\0';
+
+        if (wcscat_s(path, MAX_PATH,
+            L"SanAnSkateasTrickHUD_debug.log") != 0)
+            return;
+
+        if (_wfopen_s(&DebugLogFile, path, L"w") != 0)
+            DebugLogFile = nullptr;
+
+        if (DebugLogFile)
+        {
+            fprintf(DebugLogFile,
+                "SanAnSkateasTrickHUD - ProcessCurrentString diagnostics\n"
+                "Target: GTA San Andreas 1.0 US\n"
+                "Hook address: 0x%08X\n\n",
+                ADDRESS_CFONT_PROCESS_CURRENT_STRING);
+            fflush(DebugLogFile);
+        }
+    }
+
+    void LogProcessCurrentString(
+        bool print, float x, float y, const char* text)
+    {
+        LONG callNumber = InterlockedIncrement(&DebugCallCount);
+
+        if (callNumber > DEBUG_MAX_CALLS || !DebugLogFile)
+            return;
+
+        fprintf(
+            DebugLogFile,
+            "[%03ld] print=%d | x=%.3f | y=%.3f | text=\"%.*s\"\n",
+            callNumber,
+            print ? 1 : 0,
+            x,
+            y,
+            256,
+            text ? text : "<null>"
+        );
+
+        fflush(DebugLogFile);
+    }
 
     // --------------------------------------------------------
     // Captured SanAnSkateas HUD text
@@ -142,8 +183,6 @@ namespace TrickHUD
     std::array<std::array<char, CAPTURED_TEXT_SIZE>,
         TRICK_HISTORY_COUNT> CapturedTricks{};
 
-    // Prevent the plugin's own CFont::PrintString calls from
-    // being interpreted as text originating from SanAnSkateas.
     thread_local bool WritingOwnText = false;
 
     bool IsNear(float value, float target, float tolerance)
@@ -152,9 +191,7 @@ namespace TrickHUD
     }
 
     void CopyCapturedText(
-        char* destination,
-        size_t destinationSize,
-        const char* source)
+        char* destination, size_t destinationSize, const char* source)
     {
         if (!destination || destinationSize == 0)
             return;
@@ -164,12 +201,7 @@ namespace TrickHUD
         if (!source || !*source)
             return;
 
-        strncpy_s(
-            destination,
-            destinationSize,
-            source,
-            _TRUNCATE
-        );
+        strncpy_s(destination, destinationSize, source, _TRUNCATE);
     }
 
     void ResetCapturedHudText()
@@ -185,11 +217,6 @@ namespace TrickHUD
     void AddCapturedTrick(const char* text)
     {
         if (!text || !*text)
-            return;
-
-        // Avoid adding the same trick repeatedly when the
-        // original HUD submits the same text more than once.
-        if (strcmp(CapturedTricks[0].data(), text) == 0)
             return;
 
         for (const auto& trick : CapturedTricks)
@@ -220,12 +247,7 @@ namespace TrickHUD
             return;
 
         char buffer[CAPTURED_TEXT_SIZE]{};
-
-        CopyCapturedText(
-            buffer,
-            sizeof(buffer),
-            text
-        );
+        CopyCapturedText(buffer, sizeof(buffer), text);
 
         char* multiplierPosition = nullptr;
 
@@ -279,7 +301,6 @@ namespace TrickHUD
             *multiplierPosition = '\0';
         }
 
-        // Remove trailing whitespace from the points string.
         size_t length = strlen(buffer);
 
         while (length > 0 &&
@@ -296,19 +317,12 @@ namespace TrickHUD
         );
     }
 
-    void CaptureSanAnSkateasText(
-        float x,
-        float y,
-        const char* text)
+    void CaptureSanAnSkateasText(float x, float y, const char* text)
     {
         if (!text || !*text)
             return;
 
-        // SanAnSkateas total score:
-        // right-aligned near x=610, below the SCORE label.
-        //
-        // DrawHud uses two possible vertical positions:
-        // approximately 107.4 and 129.4 in 640x448 space.
+        // Total score.
         if (x >= 570.0f && x <= 640.0f &&
             (IsNear(y, 107.4f, 5.0f) ||
                 IsNear(y, 129.4f, 5.0f)))
@@ -321,12 +335,10 @@ namespace TrickHUD
                     text
                 );
             }
-
             return;
         }
 
-        // Trick feed:
-        // centered horizontally, near H - 92.
+        // Trick feed.
         if (IsNear(x, 320.0f, 5.0f) &&
             IsNear(y, 356.0f, 8.0f))
         {
@@ -334,8 +346,7 @@ namespace TrickHUD
             return;
         }
 
-        // Combo points and multiplier:
-        // centered horizontally, near H - 72.
+        // Combo points and multiplier.
         if (IsNear(x, 320.0f, 5.0f) &&
             IsNear(y, 376.0f, 8.0f))
         {
@@ -348,8 +359,6 @@ namespace TrickHUD
     // HUD configuration
     // --------------------------------------------------------
 
-    // The ring progress is intentionally still a test value.
-    // PrintString does not expose the original line_time bar.
     constexpr float TEST_PROGRESS = 0.68f;
 
     constexpr float RING_SIZE = 128.0f;
@@ -384,7 +393,6 @@ namespace TrickHUD
     {
         bool leftStickHeld = false;
         bool rightStickHeld = false;
-
         ULONGLONG leftStickPressedAt = 0;
         ULONGLONG rightStickPressedAt = 0;
     };
@@ -394,16 +402,11 @@ namespace TrickHUD
     bool IsGameForeground()
     {
         HWND foreground = GetForegroundWindow();
-
         if (!foreground)
             return false;
 
         DWORD processId = 0;
-
-        GetWindowThreadProcessId(
-            foreground,
-            &processId
-        );
+        GetWindowThreadProcessId(foreground, &processId);
 
         return processId == GetCurrentProcessId();
     }
@@ -423,7 +426,6 @@ namespace TrickHUD
         for (const wchar_t* dllName : dllNames)
         {
             HMODULE module = LoadLibraryW(dllName);
-
             if (!module)
                 continue;
 
@@ -436,11 +438,9 @@ namespace TrickHUD
             {
                 XInputModule = module;
                 XInputGetStateProc = getState;
-
                 OutputDebugStringW(
                     L"[SanAnSkateasTrickHUD] XInput initialized.\n"
                 );
-
                 return;
             }
 
@@ -459,28 +459,20 @@ namespace TrickHUD
 
         for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
-            ControllerInputState& controller =
-                ControllerStates[i];
-
+            ControllerInputState& controller = ControllerStates[i];
             controller = {};
 
             if (!XInputGetStateProc)
                 continue;
 
             XINPUT_STATE state{};
-
-            const DWORD result =
-                XInputGetStateProc(i, &state);
-
-            if (result != ERROR_SUCCESS)
+            if (XInputGetStateProc(i, &state) != ERROR_SUCCESS)
                 continue;
 
-            const WORD buttons =
-                state.Gamepad.wButtons;
+            WORD buttons = state.Gamepad.wButtons;
 
             controller.leftStickHeld =
                 (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
-
             controller.rightStickHeld =
                 (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
         }
@@ -488,14 +480,9 @@ namespace TrickHUD
 
     bool PollKeyboardToggle()
     {
-        const bool held =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
-        const bool pressed =
-            held && !PreviousJState;
-
+        bool held = (GetAsyncKeyState('J') & 0x8000) != 0;
+        bool pressed = held && !PreviousJState;
         PreviousJState = held;
-
         return pressed;
     }
 
@@ -504,17 +491,14 @@ namespace TrickHUD
         if (!XInputGetStateProc)
             return false;
 
-        const ULONGLONG now = GetTickCount64();
+        ULONGLONG now = GetTickCount64();
 
         for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
             XINPUT_STATE state{};
+            DWORD result = XInputGetStateProc(i, &state);
 
-            const DWORD result =
-                XInputGetStateProc(i, &state);
-
-            ControllerInputState& controller =
-                ControllerStates[i];
+            ControllerInputState& controller = ControllerStates[i];
 
             if (result != ERROR_SUCCESS)
             {
@@ -522,20 +506,15 @@ namespace TrickHUD
                 continue;
             }
 
-            const WORD buttons =
-                state.Gamepad.wButtons;
+            WORD buttons = state.Gamepad.wButtons;
 
-            const bool leftHeld =
+            bool leftHeld =
                 (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
-
-            const bool rightHeld =
+            bool rightHeld =
                 (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
 
-            const bool leftPressed =
-                leftHeld && !controller.leftStickHeld;
-
-            const bool rightPressed =
-                rightHeld && !controller.rightStickHeld;
+            bool leftPressed = leftHeld && !controller.leftStickHeld;
+            bool rightPressed = rightHeld && !controller.rightStickHeld;
 
             controller.leftStickHeld = leftHeld;
             controller.rightStickHeld = rightHeld;
@@ -550,7 +529,6 @@ namespace TrickHUD
                 {
                     controller.leftStickPressedAt = 0;
                     controller.rightStickPressedAt = 0;
-
                     return true;
                 }
             }
@@ -565,7 +543,6 @@ namespace TrickHUD
                 {
                     controller.leftStickPressedAt = 0;
                     controller.rightStickPressedAt = 0;
-
                     return true;
                 }
             }
@@ -573,16 +550,12 @@ namespace TrickHUD
             if (controller.leftStickPressedAt != 0 &&
                 now - controller.leftStickPressedAt >
                 STICK_COMBO_WINDOW_MS)
-            {
                 controller.leftStickPressedAt = 0;
-            }
 
             if (controller.rightStickPressedAt != 0 &&
                 now - controller.rightStickPressedAt >
                 STICK_COMBO_WINDOW_MS)
-            {
                 controller.rightStickPressedAt = 0;
-            }
         }
 
         return false;
@@ -601,7 +574,6 @@ namespace TrickHUD
         if (SkateSessionVisible)
         {
             ResetCapturedHudText();
-
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] Skate session ON.\n"
             );
@@ -616,7 +588,7 @@ namespace TrickHUD
 
     void UpdateSkateSession()
     {
-        const bool foreground = IsGameForeground();
+        bool foreground = IsGameForeground();
 
         if (!foreground)
         {
@@ -629,7 +601,6 @@ namespace TrickHUD
 
             ResetInputStates();
             InputWasForeground = false;
-
             return;
         }
 
@@ -641,15 +612,11 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] Game focus regained; input states synchronized.\n"
             );
-
             return;
         }
 
-        const bool keyboardToggle =
-            PollKeyboardToggle();
-
-        const bool controllerToggle =
-            PollControllerToggle();
+        bool keyboardToggle = PollKeyboardToggle();
+        bool controllerToggle = PollControllerToggle();
 
         if (keyboardToggle || controllerToggle)
             ToggleSkateSession();
@@ -665,19 +632,11 @@ namespace TrickHUD
     D3DVIEWPORT9 LastViewport{};
     bool HasLastViewport = false;
 
-    // --------------------------------------------------------
-    // 2D vertex format
-    // --------------------------------------------------------
-
     struct Vertex
     {
-        float x;
-        float y;
-        float z;
-        float rhw;
+        float x, y, z, rhw;
         D3DCOLOR color;
-        float u;
-        float v;
+        float u, v;
     };
 
     // --------------------------------------------------------
@@ -689,59 +648,40 @@ namespace TrickHUD
         if (!output || outputSize == 0)
             return false;
 
-        DWORD length = GetModuleFileNameW(
-            nullptr,
-            output,
-            outputSize
-        );
-
+        DWORD length = GetModuleFileNameW(nullptr, output, outputSize);
         if (length == 0 || length >= outputSize)
             return false;
 
         wchar_t* lastSlash = wcsrchr(output, L'\\');
-
         if (!lastSlash)
             return false;
 
         *(lastSlash + 1) = L'\0';
 
-        if (wcscat_s(
+        return wcscat_s(
             output,
             outputSize,
-            L"SanAnskateas\\TrickHUD\\radardisc.png") != 0)
-        {
-            return false;
-        }
-
-        return true;
+            L"SanAnskateas\\TrickHUD\\radardisc.png"
+        ) == 0;
     }
 
     // --------------------------------------------------------
     // Convert PNG luminance into a texture alpha mask
     // --------------------------------------------------------
 
-    bool CreateRingTexture(
-        IDirect3DDevice9* device,
-        const wchar_t* path)
+    bool CreateRingTexture(IDirect3DDevice9* device, const wchar_t* path)
     {
         if (!device || !path)
             return false;
 
         FILE* file = nullptr;
-
         if (_wfopen_s(&file, path, L"rb") != 0 || !file)
             return false;
 
-        int width = 0;
-        int height = 0;
-        int sourceChannels = 0;
+        int width = 0, height = 0, sourceChannels = 0;
 
         unsigned char* pixels = stbi_load_from_file(
-            file,
-            &width,
-            &height,
-            &sourceChannels,
-            4
+            file, &width, &height, &sourceChannels, 4
         );
 
         fclose(file);
@@ -750,7 +690,6 @@ namespace TrickHUD
         {
             if (pixels)
                 stbi_image_free(pixels);
-
             return false;
         }
 
@@ -767,8 +706,8 @@ namespace TrickHUD
 
         for (int i = 0; i < 4; ++i)
         {
-            const int x = cornerCoordinates[i][0];
-            const int y = cornerCoordinates[i][1];
+            int x = cornerCoordinates[i][0];
+            int y = cornerCoordinates[i][1];
 
             const unsigned char* pixel =
                 pixels + (y * width + x) * 4;
@@ -776,7 +715,7 @@ namespace TrickHUD
             if (pixel[3] == 0)
                 continue;
 
-            const unsigned int luminance =
+            unsigned int luminance =
                 (pixel[0] * 299u +
                     pixel[1] * 587u +
                     pixel[2] * 114u) / 1000u;
@@ -788,12 +727,7 @@ namespace TrickHUD
         bool invertMask = false;
 
         if (validCorners > 0)
-        {
-            const unsigned int average =
-                cornerLuminance / validCorners;
-
-            invertMask = average > 127;
-        }
+            invertMask = (cornerLuminance / validCorners) > 127;
 
         IDirect3DTexture9* texture = nullptr;
 
@@ -815,13 +749,7 @@ namespace TrickHUD
         }
 
         D3DLOCKED_RECT locked{};
-
-        result = texture->LockRect(
-            0,
-            &locked,
-            nullptr,
-            0
-        );
+        result = texture->LockRect(0, &locked, nullptr, 0);
 
         if (FAILED(result))
         {
@@ -843,24 +771,19 @@ namespace TrickHUD
                 const unsigned char* source =
                     pixels + (y * width + x) * 4;
 
-                const unsigned int luminance =
+                unsigned int luminance =
                     (source[0] * 299u +
                         source[1] * 587u +
                         source[2] * 114u) / 1000u;
 
-                const unsigned int mask =
-                    invertMask
-                    ? 255u - luminance
-                    : luminance;
+                unsigned int mask =
+                    invertMask ? 255u - luminance : luminance;
 
-                const unsigned int alpha =
+                unsigned int alpha =
                     (mask * source[3]) / 255u;
 
                 destination[x] = D3DCOLOR_ARGB(
-                    alpha,
-                    255,
-                    255,
-                    255
+                    alpha, 255, 255, 255
                 );
             }
         }
@@ -878,10 +801,6 @@ namespace TrickHUD
 
         return true;
     }
-
-    // --------------------------------------------------------
-    // Load texture for the current D3D device
-    // --------------------------------------------------------
 
     bool EnsureRingTexture(IDirect3DDevice9* device)
     {
@@ -913,7 +832,6 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] radardisc.png loading failed.\n"
             );
-
             return false;
         }
 
@@ -925,7 +843,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Set fixed-function texture rendering states
+    // Texture rendering states
     // --------------------------------------------------------
 
     void ConfigureTextureRendering(IDirect3DDevice9* device)
@@ -946,50 +864,33 @@ namespace TrickHUD
         device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     }
 
-    // --------------------------------------------------------
-    // Draw complete textured ring
-    // --------------------------------------------------------
-
     void DrawRingQuad(
         IDirect3DDevice9* device,
-        float x,
-        float y,
-        float size,
-        D3DCOLOR color)
+        float x, float y, float size, D3DCOLOR color)
     {
-        const float right = x + size;
-        const float bottom = y + size;
+        float right = x + size;
+        float bottom = y + size;
 
         const Vertex vertices[6] =
         {
-            { x,     y,      0.0f, 1.0f, color, 0.0f, 0.0f },
-            { right, y,      0.0f, 1.0f, color, 1.0f, 0.0f },
-            { x,     bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
+            { x, y, 0.0f, 1.0f, color, 0.0f, 0.0f },
+            { right, y, 0.0f, 1.0f, color, 1.0f, 0.0f },
+            { x, bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
 
-            { x,     bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
-            { right, y,      0.0f, 1.0f, color, 1.0f, 0.0f },
+            { x, bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
+            { right, y, 0.0f, 1.0f, color, 1.0f, 0.0f },
             { right, bottom, 0.0f, 1.0f, color, 1.0f, 1.0f }
         };
 
         device->DrawPrimitiveUP(
-            D3DPT_TRIANGLELIST,
-            2,
-            vertices,
-            sizeof(Vertex)
+            D3DPT_TRIANGLELIST, 2, vertices, sizeof(Vertex)
         );
     }
 
-    // --------------------------------------------------------
-    // Draw progress using a textured triangle fan
-    // --------------------------------------------------------
-
     void DrawProgressWedge(
         IDirect3DDevice9* device,
-        float x,
-        float y,
-        float size,
-        float progress,
-        D3DCOLOR color)
+        float x, float y, float size,
+        float progress, D3DCOLOR color)
     {
         if (!device)
             return;
@@ -1010,7 +911,7 @@ namespace TrickHUD
 
         std::vector<Vertex> vertices;
 
-        const int segmentCount = static_cast<int>(
+        int segmentCount = static_cast<int>(
             std::ceil(RING_SEGMENTS * progress)
         );
 
@@ -1018,13 +919,8 @@ namespace TrickHUD
 
         const Vertex center =
         {
-            centerX,
-            centerY,
-            0.0f,
-            1.0f,
-            color,
-            0.5f,
-            0.5f
+            centerX, centerY, 0.0f, 1.0f,
+            color, 0.5f, 0.5f
         };
 
         const float radius = size * 0.5f;
@@ -1034,42 +930,33 @@ namespace TrickHUD
 
         for (int i = 0; i < segmentCount; ++i)
         {
-            const float angle1 =
+            float angle1 =
                 -1.57079632679f +
                 (endAngle + 1.57079632679f) *
                 static_cast<float>(i) / segmentCount;
 
-            const float angle2 =
+            float angle2 =
                 -1.57079632679f +
                 (endAngle + 1.57079632679f) *
                 static_cast<float>(i + 1) / segmentCount;
 
-            const float u1 = 0.5f + std::cos(angle1) * 0.5f;
-            const float v1 = 0.5f + std::sin(angle1) * 0.5f;
+            float u1 = 0.5f + std::cos(angle1) * 0.5f;
+            float v1 = 0.5f + std::sin(angle1) * 0.5f;
+            float u2 = 0.5f + std::cos(angle2) * 0.5f;
+            float v2 = 0.5f + std::sin(angle2) * 0.5f;
 
-            const float u2 = 0.5f + std::cos(angle2) * 0.5f;
-            const float v2 = 0.5f + std::sin(angle2) * 0.5f;
-
-            const Vertex first =
+            Vertex first =
             {
                 centerX + std::cos(angle1) * radius,
                 centerY + std::sin(angle1) * radius,
-                0.0f,
-                1.0f,
-                color,
-                u1,
-                v1
+                0.0f, 1.0f, color, u1, v1
             };
 
-            const Vertex second =
+            Vertex second =
             {
                 centerX + std::cos(angle2) * radius,
                 centerY + std::sin(angle2) * radius,
-                0.0f,
-                1.0f,
-                color,
-                u2,
-                v2
+                0.0f, 1.0f, color, u2, v2
             };
 
             vertices.push_back(center);
@@ -1088,24 +975,17 @@ namespace TrickHUD
         }
     }
 
-    // --------------------------------------------------------
-    // Small water-like ripple at progress endpoint
-    // --------------------------------------------------------
-
     void DrawRippleCircle(
         IDirect3DDevice9* device,
-        float centerX,
-        float centerY,
-        float radius,
-        D3DCOLOR color)
+        float centerX, float centerY,
+        float radius, D3DCOLOR color)
     {
         constexpr int SEGMENTS = 20;
-
         std::array<Vertex, SEGMENTS + 1> vertices{};
 
         for (int i = 0; i <= SEGMENTS; ++i)
         {
-            const float angle =
+            float angle =
                 static_cast<float>(i) *
                 6.28318530718f / SEGMENTS;
 
@@ -1113,11 +993,7 @@ namespace TrickHUD
             {
                 centerX + std::cos(angle) * radius,
                 centerY + std::sin(angle) * radius,
-                0.0f,
-                1.0f,
-                color,
-                0.0f,
-                0.0f
+                0.0f, 1.0f, color, 0.0f, 0.0f
             };
         }
 
@@ -1131,46 +1007,30 @@ namespace TrickHUD
 
     void DrawProgressRipple(
         IDirect3DDevice9* device,
-        float x,
-        float y,
-        float size,
-        float progress)
+        float x, float y, float size, float progress)
     {
         if (progress <= 0.0f || progress >= 1.0f)
             return;
 
-        const float angle =
-            -1.57079632679f +
-            progress * 6.28318530718f;
+        float angle =
+            -1.57079632679f + progress * 6.28318530718f;
 
-        const float centerX =
-            x + size * 0.5f +
-            std::cos(angle) * size * 0.39f;
+        float centerX =
+            x + size * 0.5f + std::cos(angle) * size * 0.39f;
 
-        const float centerY =
-            y + size * 0.5f +
-            std::sin(angle) * size * 0.39f;
+        float centerY =
+            y + size * 0.5f + std::sin(angle) * size * 0.39f;
 
         DrawRippleCircle(
-            device,
-            centerX,
-            centerY,
-            3.0f,
+            device, centerX, centerY, 3.0f,
             D3DCOLOR_ARGB(125, 100, 230, 130)
         );
 
         DrawRippleCircle(
-            device,
-            centerX,
-            centerY,
-            5.0f,
+            device, centerX, centerY, 5.0f,
             D3DCOLOR_ARGB(65, 100, 230, 130)
         );
     }
-
-    // --------------------------------------------------------
-    // Draw ring
-    // --------------------------------------------------------
 
     void DrawTestRing(
         IDirect3DDevice9* device,
@@ -1179,70 +1039,42 @@ namespace TrickHUD
         if (!device || !EnsureRingTexture(device))
             return;
 
-        const float size = RING_SIZE;
+        float size = RING_SIZE;
 
-        const float x =
+        float x =
             static_cast<float>(viewport.X + viewport.Width)
             - RING_MARGIN_RIGHT - size;
 
-        const float y =
+        float y =
             static_cast<float>(viewport.Y + viewport.Height)
             - RING_MARGIN_BOTTOM - size;
 
         device->SetTexture(0, RingTexture);
-
         ConfigureTextureRendering(device);
 
-        DrawRingQuad(
-            device,
-            x,
-            y,
-            size,
-            COLOR_RING_EMPTY
-        );
+        DrawRingQuad(device, x, y, size, COLOR_RING_EMPTY);
 
         DrawProgressWedge(
-            device,
-            x,
-            y,
-            size,
-            TEST_PROGRESS,
-            COLOR_RING_FILL
+            device, x, y, size,
+            TEST_PROGRESS, COLOR_RING_FILL
         );
 
         device->SetTexture(0, nullptr);
 
         device->SetTextureStageState(
-            0,
-            D3DTSS_COLOROP,
-            D3DTOP_SELECTARG1
+            0, D3DTSS_COLOROP, D3DTOP_SELECTARG1
         );
-
         device->SetTextureStageState(
-            0,
-            D3DTSS_COLORARG1,
-            D3DTA_DIFFUSE
+            0, D3DTSS_COLORARG1, D3DTA_DIFFUSE
         );
-
         device->SetTextureStageState(
-            0,
-            D3DTSS_ALPHAOP,
-            D3DTOP_SELECTARG1
+            0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1
         );
-
         device->SetTextureStageState(
-            0,
-            D3DTSS_ALPHAARG1,
-            D3DTA_DIFFUSE
+            0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        DrawProgressRipple(
-            device,
-            x,
-            y,
-            size,
-            TEST_PROGRESS
-        );
+        DrawProgressRipple(device, x, y, size, TEST_PROGRESS);
     }
 
     // --------------------------------------------------------
@@ -1250,50 +1082,30 @@ namespace TrickHUD
     // --------------------------------------------------------
 
     void ConfigureNativeFont(
-        float scaleX,
-        float scaleY,
-        CRGBA color)
+        float scaleX, float scaleY, CRGBA color)
     {
         CFontSetFontStyle(FONT_GOTHIC);
         CFontSetScale(scaleX, scaleY);
         CFontSetColor(color);
-
         CFontSetAlphaFade(255.0f);
-
         CFontSetDropColor({ 0, 0, 0, 230 });
         CFontSetDropShadow(1);
         CFontSetEdge(1);
-
         CFontSetProportional(true);
         CFontSetBackground(false, false);
         CFontSetJustify(false);
-
         CFontSetOrientation(FONT_ALIGN_LEFT);
     }
 
     float GetNativeTextWidth(
-        const char* text,
-        float scaleX,
-        float scaleY)
+        const char* text, float scaleX, float scaleY)
     {
         if (!text || !*text)
             return 0.0f;
 
         CFontSetScale(scaleX, scaleY);
-
-        return CFontGetStringWidth(
-            text,
-            true,
-            false
-        );
+        return CFontGetStringWidth(text, true, false);
     }
-
-    // --------------------------------------------------------
-    // Queue text using GTA's native screen coordinates.
-    //
-    // WritingOwnText prevents this call from being captured
-    // by HookPrintString as original mod data.
-    // --------------------------------------------------------
 
     void QueueNativeText(
         const char* text,
@@ -1312,75 +1124,51 @@ namespace TrickHUD
         if (viewportWidth <= 0.0f || viewportHeight <= 0.0f)
             return;
 
-        ConfigureNativeFont(
-            scaleX,
-            scaleY,
-            color
-        );
+        ConfigureNativeFont(scaleX, scaleY, color);
 
         float finalX = pixelX;
         const float finalY = pixelY;
 
         if (center)
         {
-            const float textWidth =
-                CFontGetStringWidth(
-                    text,
-                    true,
-                    false
-                );
-
+            float textWidth = CFontGetStringWidth(text, true, false);
             finalX -= textWidth * 0.5f;
         }
 
-        const bool previousWritingState = WritingOwnText;
+        bool previousWritingState = WritingOwnText;
         WritingOwnText = true;
 
-        CFontPrintString(
-            finalX,
-            finalY,
-            text
-        );
+        CFontPrintString(finalX, finalY, text);
 
         WritingOwnText = previousWritingState;
     }
 
     // --------------------------------------------------------
-    // Queue captured HUD text before original GTA font renderer
+    // Queue captured HUD text before original font renderer
     // --------------------------------------------------------
 
     void QueueTestHUDText()
     {
-        if (!SkateSessionVisible)
+        if (!SkateSessionVisible || !HasLastViewport)
             return;
 
-        if (!HasLastViewport)
-            return;
-
-        const float viewportWidth =
-            static_cast<float>(LastViewport.Width);
-
-        const float viewportHeight =
-            static_cast<float>(LastViewport.Height);
+        float viewportWidth = static_cast<float>(LastViewport.Width);
+        float viewportHeight = static_cast<float>(LastViewport.Height);
 
         if (viewportWidth <= 0.0f || viewportHeight <= 0.0f)
             return;
 
-        const float ringX =
+        float ringX =
             static_cast<float>(LastViewport.X + LastViewport.Width)
             - RING_MARGIN_RIGHT - RING_SIZE;
 
-        const float ringY =
+        float ringY =
             static_cast<float>(LastViewport.Y + LastViewport.Height)
             - RING_MARGIN_BOTTOM - RING_SIZE;
 
-        const float ringCenterX =
-            ringX + RING_SIZE * 0.5f;
+        float ringCenterX = ringX + RING_SIZE * 0.5f;
+        float ringCenterY = ringY + RING_SIZE * 0.5f;
 
-        const float ringCenterY =
-            ringY + RING_SIZE * 0.5f;
-
-        // Captured multiplier inside the transparent center.
         if (CapturedMultiplier[0] != '\0')
         {
             QueueNativeText(
@@ -1396,7 +1184,6 @@ namespace TrickHUD
             );
         }
 
-        // Captured current combo points below the ring.
         if (CapturedComboPoints[0] != '\0')
         {
             QueueNativeText(
@@ -1412,7 +1199,6 @@ namespace TrickHUD
             );
         }
 
-        // Captured total score above the ring.
         if (CapturedTotalScore[0] != '\0')
         {
             QueueNativeText(
@@ -1440,16 +1226,12 @@ namespace TrickHUD
             );
         }
 
-        // Captured trick history.
         constexpr float TRICK_LINE_GAP = 19.0f;
         constexpr float TRICK_LIST_GAP = 12.0f;
-
         constexpr float TRICK_SCALE_X = 0.36f;
         constexpr float TRICK_SCALE_Y = 0.75f;
 
-        const float trickRight =
-            ringX - TRICK_LIST_GAP;
-
+        float trickRight = ringX - TRICK_LIST_GAP;
         int visibleTricks = 0;
 
         for (const auto& trick : CapturedTricks)
@@ -1460,33 +1242,26 @@ namespace TrickHUD
 
         if (visibleTricks > 0)
         {
-            const float trickListHeight =
+            float trickListHeight =
                 (visibleTricks - 1) * TRICK_LINE_GAP;
 
-            const float trickStartY =
+            float trickStartY =
                 ringCenterY - trickListHeight * 0.5f;
 
             int visibleIndex = 0;
 
-            // The history array stores the newest trick first.
-            // Render the oldest visible entry at the top.
             for (int i = visibleTricks - 1; i >= 0; --i)
             {
-                const char* trick =
-                    CapturedTricks[i].data();
+                const char* trick = CapturedTricks[i].data();
 
                 if (!trick || !*trick)
                     continue;
 
-                const float textWidth =
-                    GetNativeTextWidth(
-                        trick,
-                        TRICK_SCALE_X,
-                        TRICK_SCALE_Y
-                    );
+                float textWidth = GetNativeTextWidth(
+                    trick, TRICK_SCALE_X, TRICK_SCALE_Y
+                );
 
-                const float textPixelX =
-                    trickRight - textWidth;
+                float textPixelX = trickRight - textWidth;
 
                 QueueNativeText(
                     trick,
@@ -1506,35 +1281,34 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Hook for GTA SA CFont::PrintString
+    // Hook: GTA SA CFont::ProcessCurrentString
     // --------------------------------------------------------
 
-    void __cdecl HookPrintString(
+    short __cdecl HookProcessCurrentString(
+        bool print,
         float x,
         float y,
         const char* text)
     {
-        if (!WritingOwnText && SkateSessionVisible)
+        LogProcessCurrentString(print, x, y, text);
+
+        if (print && !WritingOwnText && SkateSessionVisible)
         {
-            CaptureSanAnSkateasText(
-                x,
-                y,
-                text
+            CaptureSanAnSkateasText(x, y, text);
+        }
+
+        if (OriginalProcessCurrentString)
+        {
+            return OriginalProcessCurrentString(
+                print, x, y, text
             );
         }
 
-        if (OriginalPrintString)
-        {
-            OriginalPrintString(
-                x,
-                y,
-                text
-            );
-        }
+        return 0;
     }
 
     // --------------------------------------------------------
-    // Hook for GTA SA CFont::DrawFonts
+    // Hook: GTA SA CFont::DrawFonts
     // --------------------------------------------------------
 
     void __cdecl HookDrawFonts()
@@ -1551,10 +1325,7 @@ namespace TrickHUD
 
     void DrawTestHUD(IDirect3DDevice9* device)
     {
-        if (!device)
-            return;
-
-        if (!SkateSessionVisible)
+        if (!device || !SkateSessionVisible)
             return;
 
         D3DVIEWPORT9 viewport{};
@@ -1568,8 +1339,7 @@ namespace TrickHUD
         IDirect3DStateBlock9* stateBlock = nullptr;
 
         if (FAILED(device->CreateStateBlock(
-            D3DSBT_ALL,
-            &stateBlock)) || !stateBlock)
+            D3DSBT_ALL, &stateBlock)) || !stateBlock)
         {
             return;
         }
@@ -1590,23 +1360,16 @@ namespace TrickHUD
         device->SetRenderState(D3DRS_ZENABLE, FALSE);
         device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
 
         device->SetRenderState(
-            D3DRS_SRCBLEND,
-            D3DBLEND_SRCALPHA
+            D3DRS_SRCBLEND, D3DBLEND_SRCALPHA
+        );
+        device->SetRenderState(
+            D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA
         );
 
-        device->SetRenderState(
-            D3DRS_DESTBLEND,
-            D3DBLEND_INVSRCALPHA
-        );
-
-        device->SetRenderState(
-            D3DRS_SCISSORTESTENABLE,
-            FALSE
-        );
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 
         DrawTestRing(device, viewport);
 
@@ -1621,7 +1384,6 @@ namespace TrickHUD
     HRESULT WINAPI HookEndScene(IDirect3DDevice9* device)
     {
         UpdateSkateSession();
-
         DrawTestHUD(device);
 
         if (OriginalEndScene)
@@ -1631,7 +1393,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Temporary window for obtaining the D3D9 method address
+    // Dummy window for obtaining D3D9 method address
     // --------------------------------------------------------
 
     LRESULT CALLBACK DummyWindowProc(
@@ -1640,12 +1402,7 @@ namespace TrickHUD
         WPARAM wParam,
         LPARAM lParam)
     {
-        return DefWindowProcW(
-            window,
-            message,
-            wParam,
-            lParam
-        );
+        return DefWindowProcW(window, message, wParam, lParam);
     }
 
     bool InstallEndSceneHook()
@@ -1671,8 +1428,7 @@ namespace TrickHUD
             L"TrickHUD",
             WS_OVERLAPPEDWINDOW,
             0, 0, 100, 100,
-            nullptr,
-            nullptr,
+            nullptr, nullptr,
             GetModuleHandleW(nullptr),
             nullptr
         );
@@ -1743,60 +1499,62 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Install GTA SA CFont::PrintString hook
+    // Install ProcessCurrentString hook
     // --------------------------------------------------------
 
-    bool InstallPrintStringHook()
+    bool InstallProcessCurrentStringHook()
     {
-        void* printStringAddress =
-            reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING);
+        void* address =
+            reinterpret_cast<void*>(
+                ADDRESS_CFONT_PROCESS_CURRENT_STRING
+            );
 
         MH_STATUS status = MH_CreateHook(
-            printStringAddress,
-            &HookPrintString,
-            reinterpret_cast<void**>(&OriginalPrintString)
+            address,
+            &HookProcessCurrentString,
+            reinterpret_cast<void**>(
+                &OriginalProcessCurrentString
+            )
         );
 
         if (status != MH_OK)
         {
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] CFont::PrintString hook creation failed.\n"
+                L"[SanAnSkateasTrickHUD] ProcessCurrentString hook creation failed.\n"
             );
-
             return false;
         }
 
-        status = MH_EnableHook(printStringAddress);
+        status = MH_EnableHook(address);
 
         if (status != MH_OK)
         {
-            MH_RemoveHook(printStringAddress);
+            MH_RemoveHook(address);
 
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] CFont::PrintString hook activation failed.\n"
+                L"[SanAnSkateasTrickHUD] ProcessCurrentString hook activation failed.\n"
             );
-
             return false;
         }
 
         OutputDebugStringW(
-            L"[SanAnSkateasTrickHUD] CFont::PrintString hook installed.\n"
+            L"[SanAnSkateasTrickHUD] ProcessCurrentString hook installed.\n"
         );
 
         return true;
     }
 
     // --------------------------------------------------------
-    // Install GTA SA CFont::DrawFonts hook
+    // Install DrawFonts hook
     // --------------------------------------------------------
 
     bool InstallDrawFontsHook()
     {
-        void* drawFontsAddress =
+        void* address =
             reinterpret_cast<void*>(ADDRESS_CFONT_DRAW_FONTS);
 
         MH_STATUS status = MH_CreateHook(
-            drawFontsAddress,
+            address,
             &HookDrawFonts,
             reinterpret_cast<void**>(&OriginalDrawFonts)
         );
@@ -1806,20 +1564,18 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook creation failed.\n"
             );
-
             return false;
         }
 
-        status = MH_EnableHook(drawFontsAddress);
+        status = MH_EnableHook(address);
 
         if (status != MH_OK)
         {
-            MH_RemoveHook(drawFontsAddress);
+            MH_RemoveHook(address);
 
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook activation failed.\n"
             );
-
             return false;
         }
 
@@ -1836,6 +1592,7 @@ namespace TrickHUD
 
     DWORD WINAPI InitializeThread(LPVOID)
     {
+        InitializeDebugLog();
         InitializeXInput();
 
         if (MH_Initialize() != MH_OK)
@@ -1843,11 +1600,10 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] MinHook initialization failed.\n"
             );
-
             return 1;
         }
 
-        if (!InstallPrintStringHook())
+        if (!InstallProcessCurrentStringHook())
         {
             MH_Uninitialize();
             return 1;
@@ -1856,11 +1612,15 @@ namespace TrickHUD
         if (!InstallDrawFontsHook())
         {
             MH_DisableHook(
-                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
+                reinterpret_cast<void*>(
+                    ADDRESS_CFONT_PROCESS_CURRENT_STRING
+                )
             );
 
             MH_RemoveHook(
-                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
+                reinterpret_cast<void*>(
+                    ADDRESS_CFONT_PROCESS_CURRENT_STRING
+                )
             );
 
             MH_Uninitialize();
@@ -1878,15 +1638,25 @@ namespace TrickHUD
             );
 
             MH_DisableHook(
-                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
+                reinterpret_cast<void*>(
+                    ADDRESS_CFONT_PROCESS_CURRENT_STRING
+                )
             );
 
             MH_RemoveHook(
-                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
+                reinterpret_cast<void*>(
+                    ADDRESS_CFONT_PROCESS_CURRENT_STRING
+                )
             );
 
             MH_Uninitialize();
             return 1;
+        }
+
+        if (DebugLogFile)
+        {
+            fprintf(DebugLogFile, "\nInitialization successful.\n");
+            fflush(DebugLogFile);
         }
 
         OutputDebugStringW(

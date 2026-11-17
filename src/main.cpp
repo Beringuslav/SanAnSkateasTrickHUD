@@ -104,20 +104,13 @@ namespace TrickHUD
     static_assert(sizeof(SkFeedback) == 96, "SkFeedback layout mismatch");
     static_assert(sizeof(SkScore) == 120, "SkScore layout mismatch");
 
-    using SkateActivateFn = int(__cdecl*)(SkSession*, const float*, float);
-    using SkateSessionFreeFn = void(__cdecl*)(SkSession*);
-    using SkateUpdateFn = int(__cdecl*)(SkSession*, float);
-    using SkateStepFn = int(__cdecl*)(SkSession*, const SkControls*);
-    using SkateSuspendInputFn = int(__cdecl*)(SkSession*);
+    // We deliberately hook only the two read-only data functions.
+    // Hooking lifecycle/update functions (activate, update, suspend, free)
+    // is unnecessary for the HUD and can interfere with the game-thread
+    // activation path on which SanAnSkateas starts the board.
     using SkateScoreFn = int(__cdecl*)(SkSession*, SkScore*);
     using SkateFeedbackFn = int(__cdecl*)(SkSession*, SkFeedback*);
 
-    SkateActivateFn OriginalSkActivate = nullptr;
-    SkateSessionFreeFn OriginalSkSessionFree = nullptr;
-    SkateUpdateFn OriginalSkUpdate = nullptr;
-    SkateUpdateFn OriginalSkUpdateAsync = nullptr;
-    SkateStepFn OriginalSkStep = nullptr;
-    SkateSuspendInputFn OriginalSkSuspendInput = nullptr;
     SkateScoreFn OriginalSkScore = nullptr;
     SkateFeedbackFn OriginalSkFeedback = nullptr;
 
@@ -129,8 +122,7 @@ namespace TrickHUD
     bool HaveLiveScore = false;
     bool HaveLiveFeedback = false;
     bool SkateSessionActive = false;
-    bool SkateSuspendPending = false;
-    ULONGLONG SkateSuspendTick = 0;
+    ULONGLONG LastApiDataTick = 0;
 
     // --------------------------------------------------------
     // HUD configuration
@@ -149,124 +141,37 @@ namespace TrickHUD
         D3DCOLOR_ARGB(150, 13, 47, 25);
 
     // --------------------------------------------------------
-    // Runtime API hook callbacks
+    // Runtime API data hooks
+    //
+    // Session state is inferred from the normal score/feedback reads
+    // made by SanAnSkateas while its HUD/update loop is running. We do not
+    // intercept activation, update, suspend or destruction calls.
     // --------------------------------------------------------
 
-    int __cdecl HookSkActivate(SkSession* session, const float* position, float yaw)
+    void BeginTrackingSessionIfNeeded(SkSession* session)
     {
-        const int result = OriginalSkActivate
-            ? OriginalSkActivate(session, position, yaw)
-            : -1;
-
-        if (result >= 0)
+        if (TrackedSession != session)
         {
-            AcquireSRWLockExclusive(&SkateDataLock);
             TrackedSession = session;
             LiveScore = SkScore{};
             LiveFeedback = SkFeedback{};
             HaveLiveScore = false;
             HaveLiveFeedback = false;
-            SkateSessionActive = true;
-            SkateSuspendPending = false;
-            SkateSuspendTick = 0;
-            ReleaseSRWLockExclusive(&SkateDataLock);
         }
-        return result;
-    }
 
-    void __cdecl HookSkSessionFree(SkSession* session)
-    {
-        if (OriginalSkSessionFree)
-            OriginalSkSessionFree(session);
-
-        AcquireSRWLockExclusive(&SkateDataLock);
-        if (TrackedSession == session)
-        {
-            TrackedSession = nullptr;
-            LiveScore = SkScore{};
-            LiveFeedback = SkFeedback{};
-            HaveLiveScore = false;
-            HaveLiveFeedback = false;
-            SkateSessionActive = false;
-            SkateSuspendPending = false;
-            SkateSuspendTick = 0;
-        }
-        ReleaseSRWLockExclusive(&SkateDataLock);
-    }
-
-    void MarkSkateUpdate(SkSession* session, int result)
-    {
-        if (result < 0)
-            return;
-
-        AcquireSRWLockExclusive(&SkateDataLock);
-        if (TrackedSession == session)
-        {
-            // A successful update after suspend means the session resumed.
-            SkateSessionActive = true;
-            SkateSuspendPending = false;
-            SkateSuspendTick = 0;
-        }
-        ReleaseSRWLockExclusive(&SkateDataLock);
-    }
-
-    int __cdecl HookSkUpdate(SkSession* session, float dt)
-    {
-        const int result = OriginalSkUpdate ? OriginalSkUpdate(session, dt) : -1;
-        MarkSkateUpdate(session, result);
-        return result;
-    }
-
-    int __cdecl HookSkUpdateAsync(SkSession* session, float dt)
-    {
-        const int result = OriginalSkUpdateAsync
-            ? OriginalSkUpdateAsync(session, dt)
-            : -1;
-        MarkSkateUpdate(session, result);
-        return result;
-    }
-
-    int __cdecl HookSkStep(SkSession* session, const SkControls* controls)
-    {
-        const int result = OriginalSkStep
-            ? OriginalSkStep(session, controls)
-            : -1;
-        MarkSkateUpdate(session, result);
-        return result;
-    }
-
-    int __cdecl HookSkSuspendInput(SkSession* session)
-    {
-        const int result = OriginalSkSuspendInput
-            ? OriginalSkSuspendInput(session)
-            : -1;
-
-        if (result >= 0)
-        {
-            AcquireSRWLockExclusive(&SkateDataLock);
-            if (TrackedSession == session)
-            {
-                // suspend_input is also used temporarily by SanAnSkateas
-                // for its object/dropper menu. Do not end the session here.
-                SkateSuspendPending = true;
-                SkateSuspendTick = GetTickCount64();
-            }
-            ReleaseSRWLockExclusive(&SkateDataLock);
-        }
-        return result;
+        SkateSessionActive = true;
+        LastApiDataTick = GetTickCount64();
     }
 
     int __cdecl HookSkScore(SkSession* session, SkScore* out)
     {
         const int result = OriginalSkScore ? OriginalSkScore(session, out) : -1;
-        if (result >= 0 && out)
+        if (result >= 0 && out && session)
         {
             AcquireSRWLockExclusive(&SkateDataLock);
-            if (TrackedSession == session)
-            {
-                LiveScore = *out;
-                HaveLiveScore = true;
-            }
+            BeginTrackingSessionIfNeeded(session);
+            LiveScore = *out;
+            HaveLiveScore = true;
             ReleaseSRWLockExclusive(&SkateDataLock);
         }
         return result;
@@ -277,14 +182,12 @@ namespace TrickHUD
         const int result = OriginalSkFeedback
             ? OriginalSkFeedback(session, out)
             : -1;
-        if (result >= 0 && out)
+        if (result >= 0 && out && session)
         {
             AcquireSRWLockExclusive(&SkateDataLock);
-            if (TrackedSession == session)
-            {
-                LiveFeedback = *out;
-                HaveLiveFeedback = true;
-            }
+            BeginTrackingSessionIfNeeded(session);
+            LiveFeedback = *out;
+            HaveLiveFeedback = true;
             ReleaseSRWLockExclusive(&SkateDataLock);
         }
         return result;
@@ -346,19 +249,22 @@ namespace TrickHUD
             return false;
         }
 
-        bool ok = true;
-        ok = CreateApiHook(SkateApiModule, "sk_activate", reinterpret_cast<void*>(&HookSkActivate), reinterpret_cast<void**>(&OriginalSkActivate)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_session_free", reinterpret_cast<void*>(&HookSkSessionFree), reinterpret_cast<void**>(&OriginalSkSessionFree)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_update", reinterpret_cast<void*>(&HookSkUpdate), reinterpret_cast<void**>(&OriginalSkUpdate)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_update_async", reinterpret_cast<void*>(&HookSkUpdateAsync), reinterpret_cast<void**>(&OriginalSkUpdateAsync)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_step", reinterpret_cast<void*>(&HookSkStep), reinterpret_cast<void**>(&OriginalSkStep)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_suspend_input", reinterpret_cast<void*>(&HookSkSuspendInput), reinterpret_cast<void**>(&OriginalSkSuspendInput)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_score", reinterpret_cast<void*>(&HookSkScore), reinterpret_cast<void**>(&OriginalSkScore)) && ok;
-        ok = CreateApiHook(SkateApiModule, "sk_feedback", reinterpret_cast<void*>(&HookSkFeedback), reinterpret_cast<void**>(&OriginalSkFeedback)) && ok;
+        // Keep the integration deliberately narrow: only observe the two
+        // data getters. No hooks are placed on sk_activate, sk_update*,
+        // sk_step, sk_suspend_input or sk_session_free.
+        const bool scoreOk = CreateApiHook(
+            SkateApiModule, "sk_score",
+            reinterpret_cast<void*>(&HookSkScore),
+            reinterpret_cast<void**>(&OriginalSkScore));
 
-        if (!ok)
+        const bool feedbackOk = CreateApiHook(
+            SkateApiModule, "sk_feedback",
+            reinterpret_cast<void*>(&HookSkFeedback),
+            reinterpret_cast<void**>(&OriginalSkFeedback));
+
+        if (!scoreOk || !feedbackOk)
         {
-            OutputDebugStringW(L"[SanAnSkateasTrickHUD] One or more SanAnSkateas API hooks failed.\n");
+            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install both read-only API hooks.\n");
             return false;
         }
 
@@ -378,16 +284,17 @@ namespace TrickHUD
     {
         AcquireSRWLockExclusive(&SkateDataLock);
 
-        if (SkateSuspendPending &&
-            SkateSuspendTick != 0 &&
-            GetTickCount64() - SkateSuspendTick > 900)
-        {
-            // Stop() suspends input and then stops updating. A temporary
-            // dropper menu resumes on the next update and clears this flag.
-            SkateSessionActive = false;
-        }
+        const ULONGLONG now = GetTickCount64();
+        const bool recentlyUpdated = LastApiDataTick != 0 &&
+            (now - LastApiDataTick) <= 1200;
 
-        data.active = SkateSessionActive;
+        // The original mod stops requesting score/feedback after Stop().
+        // A temporary pause/menu may also stop requests; in that case the
+        // HUD simply hides until SanAnSkateas resumes its normal update loop.
+        if (!recentlyUpdated)
+            SkateSessionActive = false;
+
+        data.active = SkateSessionActive && recentlyUpdated;
         data.valid = HaveLiveScore && HaveLiveFeedback;
         data.score = LiveScore;
         data.feedback = LiveFeedback;

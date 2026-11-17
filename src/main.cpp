@@ -249,26 +249,20 @@ namespace TrickHUD
             return false;
         }
 
-        // Keep the integration deliberately narrow: only observe the two
-        // data getters. No hooks are placed on sk_activate, sk_update*,
-        // sk_step, sk_suspend_input or sk_session_free.
+        // Diagnostic build: install only sk_score. The sk_feedback hook is
+        // deliberately disabled so the two API getters can be tested apart.
         const bool scoreOk = CreateApiHook(
             SkateApiModule, "sk_score",
             reinterpret_cast<void*>(&HookSkScore),
             reinterpret_cast<void**>(&OriginalSkScore));
 
-        const bool feedbackOk = CreateApiHook(
-            SkateApiModule, "sk_feedback",
-            reinterpret_cast<void*>(&HookSkFeedback),
-            reinterpret_cast<void**>(&OriginalSkFeedback));
-
-        if (!scoreOk || !feedbackOk)
+        if (!scoreOk)
         {
-            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install both read-only API hooks.\n");
+            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install sk_score hook.\n");
             return false;
         }
 
-        OutputDebugStringW(L"[SanAnSkateasTrickHUD] SanAnSkateas API hooks installed.\n");
+        OutputDebugStringW(L"[SanAnSkateasTrickHUD] Diagnostic sk_score hook installed.\n");
         return true;
     }
 
@@ -295,7 +289,7 @@ namespace TrickHUD
             SkateSessionActive = false;
 
         data.active = SkateSessionActive && recentlyUpdated;
-        data.valid = HaveLiveScore && HaveLiveFeedback;
+        data.valid = HaveLiveScore;
         data.score = LiveScore;
         data.feedback = LiveFeedback;
 
@@ -1589,26 +1583,27 @@ namespace TrickHUD
 
     DWORD WINAPI InitializeThread(LPVOID)
     {
-        if (MH_Initialize() != MH_OK)
+        const MH_STATUS initStatus = MH_Initialize();
+        if (initStatus != MH_OK && initStatus != MH_ERROR_ALREADY_INITIALIZED)
         {
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] MinHook initialization failed.\n"
             );
-
             return 1;
         }
 
         LoadTrickNames();
 
-        // DIAGNOSTIC BUILD:
-        // Do not load skate_ffi.dll and do not install any SanAnSkateas API hooks.
-        // This isolates the EndScene/HUD plugin from the skate session API.
-        // Live trick data (and therefore the HUD display) is intentionally unavailable
-        // in this test build. The purpose is only to verify whether board activation
-        // still crashes while this ASI is loaded.
-        OutputDebugStringW(
-            L"[SanAnSkateasTrickHUD] Diagnostic mode: all skate_ffi API hooks are disabled.\n"
-        );
+        // Install only the score observer. It does not call the Skate API
+        // itself: it forwards the original call first, then copies the result.
+        // This keeps API access on the same game thread used by SanAnSkateas.
+        if (!InstallSkateApiHooks())
+        {
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Could not attach to skate_ffi.dll sk_score.\n"
+            );
+            return 1;
+        }
 
         if (!InstallEndSceneHook())
         {
@@ -1621,7 +1616,7 @@ namespace TrickHUD
         }
 
         OutputDebugStringW(
-            L"[SanAnSkateasTrickHUD] Initialization successful.\n"
+            L"[SanAnSkateasTrickHUD] Initialization successful; live score hook and EndScene hook are active.\n"
         );
 
         return 0;

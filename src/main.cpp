@@ -67,6 +67,9 @@ namespace TrickHUD
     using SetOrientationFunction = void(__cdecl*)(unsigned char);
     using GetStringWidthFunction = float(__cdecl*)(const char*, bool, bool);
 
+    // FIX: brakujący typ funkcji CFont::PrintString.
+    using PrintStringFunction = void(__cdecl*)(float, float, const char*);
+
     constexpr unsigned char FONT_ALIGN_CENTER = 0;
     constexpr unsigned char FONT_ALIGN_LEFT = 1;
     constexpr unsigned char FONT_ALIGN_RIGHT = 2;
@@ -101,7 +104,6 @@ namespace TrickHUD
 
     // --------------------------------------------------------
     // Viewport
-    // Deklaracje muszą znajdować się przed GetReferenceCoordinates().
     // --------------------------------------------------------
 
     D3DVIEWPORT9 LastViewport{};

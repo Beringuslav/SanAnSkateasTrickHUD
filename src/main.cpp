@@ -3,6 +3,7 @@
 #define NOMINMAX
 
 #include <Windows.h>
+#include <Xinput.h>
 #include <d3d9.h>
 #include <MinHook.h>
 
@@ -141,6 +142,244 @@ namespace TrickHUD
 
     constexpr D3DCOLOR COLOR_RING_EMPTY =
         D3DCOLOR_ARGB(150, 13, 47, 25);
+
+    // --------------------------------------------------------
+    // Skate session input detection
+    // --------------------------------------------------------
+    //
+    // This plugin mirrors the original toggle inputs:
+    // J or L3 + R3.
+    //
+    // It does not directly access the original mod's
+    // internal g_skate.active variable.
+    // --------------------------------------------------------
+
+    using XInputGetStateFunction =
+        DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+
+    HMODULE XInputModule = nullptr;
+    XInputGetStateFunction XInputGetStateProc = nullptr;
+
+    bool SkateSessionVisible = false;
+
+    bool PreviousJState = false;
+
+    constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
+
+    struct ControllerInputState
+    {
+        bool leftStickHeld = false;
+        bool rightStickHeld = false;
+
+        ULONGLONG leftStickPressedAt = 0;
+        ULONGLONG rightStickPressedAt = 0;
+    };
+
+    std::array<ControllerInputState, 4> ControllerStates{};
+
+    bool IsGameForeground()
+    {
+        HWND foreground = GetForegroundWindow();
+
+        if (!foreground)
+            return false;
+
+        DWORD processId = 0;
+
+        GetWindowThreadProcessId(
+            foreground,
+            &processId
+        );
+
+        return processId == GetCurrentProcessId();
+    }
+
+    void InitializeXInput()
+    {
+        if (XInputGetStateProc)
+            return;
+
+        const wchar_t* dllNames[] =
+        {
+            L"xinput1_4.dll",
+            L"xinput1_3.dll",
+            L"xinput9_1_0.dll"
+        };
+
+        for (const wchar_t* dllName : dllNames)
+        {
+            HMODULE module = LoadLibraryW(dllName);
+
+            if (!module)
+                continue;
+
+            auto getState =
+                reinterpret_cast<XInputGetStateFunction>(
+                    GetProcAddress(module, "XInputGetState")
+                );
+
+            if (getState)
+            {
+                XInputModule = module;
+                XInputGetStateProc = getState;
+
+                OutputDebugStringW(
+                    L"[SanAnSkateasTrickHUD] XInput initialized.\n"
+                );
+
+                return;
+            }
+
+            FreeLibrary(module);
+        }
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] XInput unavailable.\n"
+        );
+    }
+
+    bool PollKeyboardToggle(bool allowToggle)
+    {
+        const bool held =
+            (GetAsyncKeyState('J') & 0x8000) != 0;
+
+        const bool pressed =
+            held && !PreviousJState;
+
+        PreviousJState = held;
+
+        return allowToggle && pressed;
+    }
+
+    bool PollControllerToggle(bool allowToggle)
+    {
+        if (!XInputGetStateProc)
+            return false;
+
+        const ULONGLONG now = GetTickCount64();
+
+        for (DWORD i = 0; i < 4; ++i)
+        {
+            XINPUT_STATE state{};
+
+            const DWORD result =
+                XInputGetStateProc(i, &state);
+
+            ControllerInputState& controller =
+                ControllerStates[i];
+
+            if (result != ERROR_SUCCESS)
+            {
+                controller = {};
+                continue;
+            }
+
+            const WORD buttons =
+                state.Gamepad.wButtons;
+
+            const bool leftHeld =
+                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
+            const bool rightHeld =
+                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+
+            const bool leftPressed =
+                leftHeld && !controller.leftStickHeld;
+
+            const bool rightPressed =
+                rightHeld && !controller.rightStickHeld;
+
+            controller.leftStickHeld = leftHeld;
+            controller.rightStickHeld = rightHeld;
+
+            // Do not generate a toggle while the game
+            // is not the foreground process.
+            if (!allowToggle)
+            {
+                controller.leftStickPressedAt = 0;
+                controller.rightStickPressedAt = 0;
+                continue;
+            }
+
+            if (leftPressed)
+            {
+                controller.leftStickPressedAt = now;
+
+                if (controller.rightStickPressedAt != 0 &&
+                    now - controller.rightStickPressedAt <=
+                    STICK_COMBO_WINDOW_MS)
+                {
+                    controller.leftStickPressedAt = 0;
+                    controller.rightStickPressedAt = 0;
+
+                    return true;
+                }
+            }
+
+            if (rightPressed)
+            {
+                controller.rightStickPressedAt = now;
+
+                if (controller.leftStickPressedAt != 0 &&
+                    now - controller.leftStickPressedAt <=
+                    STICK_COMBO_WINDOW_MS)
+                {
+                    controller.leftStickPressedAt = 0;
+                    controller.rightStickPressedAt = 0;
+
+                    return true;
+                }
+            }
+
+            if (controller.leftStickPressedAt != 0 &&
+                now - controller.leftStickPressedAt >
+                STICK_COMBO_WINDOW_MS)
+            {
+                controller.leftStickPressedAt = 0;
+            }
+
+            if (controller.rightStickPressedAt != 0 &&
+                now - controller.rightStickPressedAt >
+                STICK_COMBO_WINDOW_MS)
+            {
+                controller.rightStickPressedAt = 0;
+            }
+        }
+
+        return false;
+    }
+
+    void ToggleSkateSession()
+    {
+        SkateSessionVisible = !SkateSessionVisible;
+
+        if (SkateSessionVisible)
+        {
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Skate session ON.\n"
+            );
+        }
+        else
+        {
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Skate session OFF.\n"
+            );
+        }
+    }
+
+    void UpdateSkateSession()
+    {
+        const bool foreground = IsGameForeground();
+
+        const bool keyboardToggle =
+            PollKeyboardToggle(foreground);
+
+        const bool controllerToggle =
+            PollControllerToggle(foreground);
+
+        if (keyboardToggle || controllerToggle)
+            ToggleSkateSession();
+    }
 
     // --------------------------------------------------------
     // Texture resources
@@ -818,7 +1057,7 @@ namespace TrickHUD
                 );
 
             // Keep GTA's returned text width in its native
-            // coordinate system, matching the previous version.
+            // coordinate system, matching the working version.
             finalX -= textWidth * 0.5f;
         }
 
@@ -835,6 +1074,9 @@ namespace TrickHUD
 
     void QueueTestHUDText()
     {
+        if (!SkateSessionVisible)
+            return;
+
         if (!HasLastViewport)
             return;
 
@@ -913,7 +1155,7 @@ namespace TrickHUD
             true
         );
 
-        // Trick list on the left side of the ring.
+        // Test trick list on the left side of the ring.
         constexpr const char* TRICK_NAMES[] =
         {
             "KICKFLIP",
@@ -990,6 +1232,9 @@ namespace TrickHUD
         if (!device)
             return;
 
+        if (!SkateSessionVisible)
+            return;
+
         D3DVIEWPORT9 viewport{};
 
         if (FAILED(device->GetViewport(&viewport)))
@@ -1055,6 +1300,9 @@ namespace TrickHUD
 
     HRESULT WINAPI HookEndScene(IDirect3DDevice9* device)
     {
+        // Update the mirrored session state once per EndScene.
+        UpdateSkateSession();
+
         DrawTestHUD(device);
 
         if (OriginalEndScene)
@@ -1225,6 +1473,9 @@ namespace TrickHUD
 
     DWORD WINAPI InitializeThread(LPVOID)
     {
+        // Load XInput before the rendering hooks are installed.
+        InitializeXInput();
+
         if (MH_Initialize() != MH_OK)
         {
             OutputDebugStringW(

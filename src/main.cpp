@@ -82,158 +82,194 @@ namespace TrickHUD
         float v;
     };
 
+    constexpr DWORD MAX_VERTICES = 64 * 5 * 7 * 6;
+
     // --------------------------------------------------------
-    // Native GTA San Andreas font interface (GTA SA 1.0 US)
-    //
-    // These wrappers call the game's own CFont routines. No
-    // third-party font renderer or copied mod implementation.
+    // Original compact 5x7 bitmap font for HUD labels and values
     // --------------------------------------------------------
 
-    struct GameRGBA
+    const std::uint8_t* GetGlyph(char character)
     {
-        unsigned char r;
-        unsigned char g;
-        unsigned char b;
-        unsigned char a;
-    };
+        static constexpr std::uint8_t glyphs[][7] =
+        {
+            // A-Z
+            { 14,17,17,31,17,17,17 }, // A
+            { 30,17,17,30,17,17,30 }, // B
+            { 14,17,16,16,16,17,14 }, // C
+            { 30,17,17,17,17,17,30 }, // D
+            { 31,16,16,30,16,16,31 }, // E
+            { 31,16,16,30,16,16,16 }, // F
+            { 14,17,16,23,17,17,15 }, // G
+            { 17,17,17,31,17,17,17 }, // H
+            { 31,4,4,4,4,4,31 },       // I
+            { 7,2,2,2,18,18,12 },      // J
+            { 17,18,20,24,20,18,17 }, // K
+            { 16,16,16,16,16,16,31 }, // L
+            { 17,27,21,21,17,17,17 }, // M
+            { 17,25,21,19,17,17,17 }, // N
+            { 14,17,17,17,17,17,14 }, // O
+            { 30,17,17,30,16,16,16 }, // P
+            { 14,17,17,17,21,18,13 }, // Q
+            { 30,17,17,30,20,18,17 }, // R
+            { 15,16,16,14,1,1,30 },   // S
+            { 31,4,4,4,4,4,4 },       // T
+            { 17,17,17,17,17,17,14 }, // U
+            { 17,17,17,17,17,10,4 },  // V
+            { 17,17,17,21,21,21,10 }, // W
+            { 17,17,10,4,10,17,17 },  // X
+            { 17,17,10,4,4,4,4 },     // Y
+            { 31,1,2,4,8,16,31 },     // Z
 
-    using FontSetScaleFn = void(__cdecl*)(float, float);
-    using FontSetColorFn = void(__cdecl*)(GameRGBA);
-    using FontSetStyleFn = void(__cdecl*)(short);
-    using FontSetAlphaFadeFn = void(__cdecl*)(float);
-    using FontSetDropColorFn = void(__cdecl*)(GameRGBA);
-    using FontSetDropShadowFn = void(__cdecl*)(short);
-    using FontSetEdgeFn = void(__cdecl*)(short);
-    using FontSetProportionalFn = void(__cdecl*)(bool);
-    using FontSetBackgroundFn = void(__cdecl*)(bool, bool);
-    using FontSetJustifyFn = void(__cdecl*)(bool);
-    using FontSetOrientationFn = void(__cdecl*)(unsigned char);
-    using FontSetWrapXFn = void(__cdecl*)(float);
-    using FontGetStringWidthFn = float(__cdecl*)(const char*, bool, bool);
-    using FontPrintStringFn = void(__cdecl*)(float, float, const char*);
-    using FontDrawFontsFn = void(__cdecl*)();
+            // 0-9
+            { 14,17,19,21,25,17,14 }, // 0
+            { 4,12,4,4,4,4,14 },      // 1
+            { 14,17,1,2,4,8,31 },     // 2
+            { 30,1,1,14,1,1,30 },     // 3
+            { 2,6,10,18,31,2,2 },     // 4
+            { 31,16,16,30,1,1,30 },   // 5
+            { 14,16,16,30,17,17,14 }, // 6
+            { 31,1,2,4,8,8,8 },       // 7
+            { 14,17,17,14,17,17,14 }, // 8
+            { 14,17,17,15,1,1,14 },   // 9
 
-    constexpr DWORD ADDRESS_FONT_SET_SCALE = 0x719380;
-    constexpr DWORD ADDRESS_FONT_SET_COLOR = 0x719430;
-    constexpr DWORD ADDRESS_FONT_SET_STYLE = 0x719490;
-    constexpr DWORD ADDRESS_FONT_SET_ALPHA_FADE = 0x719500;
-    constexpr DWORD ADDRESS_FONT_SET_DROP_COLOR = 0x719510;
-    constexpr DWORD ADDRESS_FONT_SET_DROP_SHADOW = 0x719570;
-    constexpr DWORD ADDRESS_FONT_SET_EDGE = 0x719590;
-    constexpr DWORD ADDRESS_FONT_SET_PROPORTIONAL = 0x7195B0;
-    constexpr DWORD ADDRESS_FONT_SET_BACKGROUND = 0x7195C0;
-    constexpr DWORD ADDRESS_FONT_SET_JUSTIFY = 0x719600;
-    constexpr DWORD ADDRESS_FONT_SET_ORIENTATION = 0x719610;
-    constexpr DWORD ADDRESS_FONT_SET_WRAP_X = 0x7194D0;
-    constexpr DWORD ADDRESS_FONT_GET_STRING_WIDTH = 0x71A0E0;
-    constexpr DWORD ADDRESS_FONT_PRINT_STRING = 0x71A700;
-    constexpr DWORD ADDRESS_FONT_DRAW_FONTS = 0x71A210;
+            // Punctuation: colon, comma, period, hyphen
+            { 0,4,4,0,4,4,0 },        // :
+            { 0,0,0,0,4,4,8 },        // ,
+            { 0,0,0,0,0,6,6 },        // .
+            { 0,0,0,31,0,0,0 }        // -
+        };
 
-    constexpr short GTA_FONT_GOTHIC = 0;
-    constexpr unsigned char GTA_FONT_ALIGN_LEFT = 1;
+        static constexpr char characters[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:,.-";
 
-    // GTA's 2D font coordinate space is 640x448. The ring is drawn
-    // in the D3D viewport, so positions are converted before printing.
-    constexpr float GTA_FONT_SCREEN_WIDTH = 640.0f;
-    constexpr float GTA_FONT_SCREEN_HEIGHT = 448.0f;
+        character = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(character))
+        );
 
-    template <typename Function>
-    Function GetGameFunction(DWORD address)
-    {
-        return reinterpret_cast<Function>(address);
+        const char* found = std::strchr(characters, character);
+
+        if (!found)
+            return nullptr;
+
+        const std::size_t index =
+            static_cast<std::size_t>(found - characters);
+
+        return glyphs[index];
     }
 
-    float MeasureGameText(const char* text, float scaleX, float scaleY)
+    // --------------------------------------------------------
+    // Bitmap text geometry
+    // --------------------------------------------------------
+
+    void DrawBitmapText(
+        IDirect3DDevice9* device,
+        const char* text,
+        float x,
+        float y,
+        float scale,
+        D3DCOLOR color,
+        float offsetX = 0.0f,
+        float offsetY = 0.0f)
+    {
+        if (!device || !text)
+            return;
+
+        std::array<Vertex, MAX_VERTICES> vertices{};
+        DWORD vertexCount = 0;
+
+        float cursorX = x + offsetX;
+
+        for (const char* character = text; *character; ++character)
+        {
+            const std::uint8_t* glyph = GetGlyph(*character);
+
+            if (glyph)
+            {
+                for (int row = 0; row < 7; ++row)
+                {
+                    for (int column = 0; column < 5; ++column)
+                    {
+                        const std::uint8_t mask =
+                            static_cast<std::uint8_t>(1 << (4 - column));
+
+                        if ((glyph[row] & mask) == 0)
+                            continue;
+
+                        const float left =
+                            cursorX + column * scale;
+
+                        const float top =
+                            y + offsetY + row * scale;
+
+                        const float right = left + scale;
+                        const float bottom = top + scale;
+
+                        const Vertex quad[6] =
+                        {
+                            { left,  top,    0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { right, top,    0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { left,  bottom, 0.0f, 1.0f, color, 0.0f, 0.0f },
+
+                            { left,  bottom, 0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { right, top,    0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { right, bottom, 0.0f, 1.0f, color, 0.0f, 0.0f }
+                        };
+
+                        for (int i = 0; i < 6; ++i)
+                        {
+                            if (vertexCount >= MAX_VERTICES)
+                                break;
+
+                            vertices[vertexCount++] = quad[i];
+                        }
+                    }
+                }
+            }
+
+            cursorX += 6.0f * scale;
+        }
+
+        if (vertexCount == 0)
+            return;
+
+        device->DrawPrimitiveUP(
+            D3DPT_TRIANGLELIST,
+            vertexCount / 3,
+            vertices.data(),
+            sizeof(Vertex)
+        );
+    }
+
+    float GetBitmapTextWidth(const char* text, float scale)
     {
         if (!text || !*text)
             return 0.0f;
 
-        const auto setStyle =
-            GetGameFunction<FontSetStyleFn>(ADDRESS_FONT_SET_STYLE);
-        const auto setScale =
-            GetGameFunction<FontSetScaleFn>(ADDRESS_FONT_SET_SCALE);
-        const auto setProportional =
-            GetGameFunction<FontSetProportionalFn>(ADDRESS_FONT_SET_PROPORTIONAL);
-        const auto getWidth =
-            GetGameFunction<FontGetStringWidthFn>(ADDRESS_FONT_GET_STRING_WIDTH);
-
-        setStyle(GTA_FONT_GOTHIC);
-        setScale(scaleX, scaleY);
-        setProportional(true);
-
-        return getWidth(text, true, false);
+        return static_cast<float>(std::strlen(text)) * 6.0f * scale;
     }
 
-    void QueueGameText(
+    void DrawStyledText(
+        IDirect3DDevice9* device,
         const char* text,
         float x,
         float y,
-        float scaleX,
-        float scaleY,
-        GameRGBA color)
+        float scale,
+        D3DCOLOR color)
     {
-        if (!text || !*text)
+        if (!device || !text)
             return;
 
-        GetGameFunction<FontSetStyleFn>(
-            ADDRESS_FONT_SET_STYLE)(GTA_FONT_GOTHIC);
+        const D3DCOLOR shadow = D3DCOLOR_ARGB(175, 0, 0, 0);
+        const D3DCOLOR outline = D3DCOLOR_ARGB(255, 0, 0, 0);
 
-        GetGameFunction<FontSetScaleFn>(
-            ADDRESS_FONT_SET_SCALE)(scaleX, scaleY);
+        DrawBitmapText(device, text, x, y, scale, shadow, 1.5f, 1.5f);
 
-        GetGameFunction<FontSetColorFn>(
-            ADDRESS_FONT_SET_COLOR)(color);
+        DrawBitmapText(device, text, x, y, scale, outline, -1.0f, 0.0f);
+        DrawBitmapText(device, text, x, y, scale, outline, 1.0f, 0.0f);
+        DrawBitmapText(device, text, x, y, scale, outline, 0.0f, -1.0f);
+        DrawBitmapText(device, text, x, y, scale, outline, 0.0f, 1.0f);
 
-        GetGameFunction<FontSetAlphaFadeFn>(
-            ADDRESS_FONT_SET_ALPHA_FADE)(255.0f);
-
-        GetGameFunction<FontSetDropColorFn>(
-            ADDRESS_FONT_SET_DROP_COLOR)(
-                GameRGBA{ 0, 0, 0, 255 });
-
-        GetGameFunction<FontSetDropShadowFn>(
-            ADDRESS_FONT_SET_DROP_SHADOW)(1);
-
-        GetGameFunction<FontSetEdgeFn>(
-            ADDRESS_FONT_SET_EDGE)(1);
-
-        GetGameFunction<FontSetProportionalFn>(
-            ADDRESS_FONT_SET_PROPORTIONAL)(true);
-
-        GetGameFunction<FontSetBackgroundFn>(
-            ADDRESS_FONT_SET_BACKGROUND)(false, false);
-
-        GetGameFunction<FontSetJustifyFn>(
-            ADDRESS_FONT_SET_JUSTIFY)(false);
-
-        GetGameFunction<FontSetOrientationFn>(
-            ADDRESS_FONT_SET_ORIENTATION)(GTA_FONT_ALIGN_LEFT);
-
-        GetGameFunction<FontSetWrapXFn>(
-            ADDRESS_FONT_SET_WRAP_X)(GTA_FONT_SCREEN_WIDTH);
-
-        GetGameFunction<FontPrintStringFn>(
-            ADDRESS_FONT_PRINT_STRING)(x, y, text);
-    }
-
-    void DrawQueuedGameText()
-    {
-        // Flush the GTA CFont queue after the ring has been drawn.
-        GetGameFunction<FontDrawFontsFn>(
-            ADDRESS_FONT_DRAW_FONTS)();
-
-        // Leave predictable font state for the game's next frame.
-        GetGameFunction<FontSetEdgeFn>(
-            ADDRESS_FONT_SET_EDGE)(0);
-
-        GetGameFunction<FontSetDropShadowFn>(
-            ADDRESS_FONT_SET_DROP_SHADOW)(0);
-
-        GetGameFunction<FontSetBackgroundFn>(
-            ADDRESS_FONT_SET_BACKGROUND)(false, false);
-
-        GetGameFunction<FontSetJustifyFn>(
-            ADDRESS_FONT_SET_JUSTIFY)(false);
+        DrawBitmapText(device, text, x, y, scale, color);
     }
 
     // --------------------------------------------------------
@@ -936,10 +972,35 @@ namespace TrickHUD
         DrawTestRing(device, viewport);
 
         // ----------------------------------------------------
-        // Temporary layout preview using the native GTA font.
-        // Values remain placeholders until live SanAnSkateas
-        // score and trick data can be read independently.
+        // Temporary layout preview.
+        // These values are visual placeholders, not live game data.
         // ----------------------------------------------------
+
+        device->SetTexture(0, nullptr);
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLOROP,
+            D3DTOP_SELECTARG1
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLORARG1,
+            D3DTA_DIFFUSE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAOP,
+            D3DTOP_SELECTARG1
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAARG1,
+            D3DTA_DIFFUSE
+        );
 
         const float ringX =
             static_cast<float>(viewport.X + viewport.Width)
@@ -952,127 +1013,72 @@ namespace TrickHUD
         const float ringCenterX = ringX + RING_SIZE * 0.5f;
         const float ringCenterY = ringY + RING_SIZE * 0.5f;
 
-        const float pixelToFontX =
-            GTA_FONT_SCREEN_WIDTH / static_cast<float>(viewport.Width);
+        // Multiplier inside the transparent center of radardisc.
+        constexpr char MULTIPLIER_TEXT[] = "X1.5";
+        constexpr float MULTIPLIER_SCALE = 1.35f;
 
-        const float pixelToFontY =
-            GTA_FONT_SCREEN_HEIGHT / static_cast<float>(viewport.Height);
+        const float multiplierX =
+            ringCenterX -
+            GetBitmapTextWidth(MULTIPLIER_TEXT, MULTIPLIER_SCALE) * 0.5f;
 
-        const float ringLeftFont = ringX * pixelToFontX;
-        const float ringTopFont = ringY * pixelToFontY;
-        const float ringCenterXFont = ringCenterX * pixelToFontX;
-        const float ringCenterYFont = ringCenterY * pixelToFontY;
+        const float multiplierY =
+            ringCenterY - (7.0f * MULTIPLIER_SCALE) * 0.5f;
 
-        const GameRGBA white = { 255, 255, 255, 255 };
-        const GameRGBA green = { 53, 173, 77, 255 };
-
-        // Font sizes are deliberately compact, using the native
-        // GTA font rather than the former custom 5x7 bitmap font.
-        constexpr float SCORE_VALUE_SCALE_X = 0.42f;
-        constexpr float SCORE_VALUE_SCALE_Y = 0.84f;
-
-        constexpr float SCORE_LABEL_SCALE_X = 0.36f;
-        constexpr float SCORE_LABEL_SCALE_Y = 0.72f;
-
-        constexpr float MULTIPLIER_SCALE_X = 0.40f;
-        constexpr float MULTIPLIER_SCALE_Y = 0.80f;
-
-        constexpr float COMBO_POINTS_SCALE_X = 0.43f;
-        constexpr float COMBO_POINTS_SCALE_Y = 0.86f;
-
-        constexpr float TRICK_SCALE_X = 0.31f;
-        constexpr float TRICK_SCALE_Y = 0.62f;
-
-        constexpr float TOP_LINE_GAP = 2.0f;
-        constexpr float TOP_STACK_GAP = 3.0f;
-        constexpr float TRICK_LIST_GAP = 8.0f;
-        constexpr float TRICK_LINE_GAP = 2.0f;
-
-        // 1) Total accumulated player score, centered above SCORE.
-        constexpr char TOTAL_SCORE_TEXT[] = "12,450";
-
-        const float totalScoreWidth = MeasureGameText(
-            TOTAL_SCORE_TEXT,
-            SCORE_VALUE_SCALE_X,
-            SCORE_VALUE_SCALE_Y
+        DrawStyledText(
+            device,
+            MULTIPLIER_TEXT,
+            multiplierX,
+            multiplierY,
+            MULTIPLIER_SCALE,
+            D3DCOLOR_ARGB(255, 53, 173, 77)
         );
+
+        // Current combo points below the ring.
+        constexpr char COMBO_POINTS_TEXT[] = "1,250";
+        constexpr float COMBO_POINTS_SCALE = 1.65f;
+
+        const float comboPointsX =
+            ringCenterX -
+            GetBitmapTextWidth(COMBO_POINTS_TEXT, COMBO_POINTS_SCALE) * 0.5f;
+
+        const float comboPointsY =
+            ringY + RING_SIZE + 5.0f;
+
+        DrawStyledText(
+            device,
+            COMBO_POINTS_TEXT,
+            comboPointsX,
+            comboPointsY,
+            COMBO_POINTS_SCALE,
+            D3DCOLOR_ARGB(255, 255, 255, 255)
+        );
+
+        // Total player score above the ring.
+        constexpr char TOTAL_SCORE_TEXT[] = "SCORE: 12,450";
+        constexpr float TOTAL_SCORE_SCALE = 1.15f;
+
+        const float totalScoreX =
+            ringCenterX -
+            GetBitmapTextWidth(TOTAL_SCORE_TEXT, TOTAL_SCORE_SCALE) * 0.5f;
 
         const float totalScoreY =
-            ringTopFont -
-            (SCORE_VALUE_SCALE_Y * 12.0f) -
-            TOP_LINE_GAP -
-            (SCORE_LABEL_SCALE_Y * 12.0f) -
-            TOP_STACK_GAP;
+            ringY - (7.0f * TOTAL_SCORE_SCALE) - 5.0f;
 
-        QueueGameText(
+        DrawStyledText(
+            device,
             TOTAL_SCORE_TEXT,
-            ringCenterXFont - totalScoreWidth * 0.5f,
+            totalScoreX,
             totalScoreY,
-            SCORE_VALUE_SCALE_X,
-            SCORE_VALUE_SCALE_Y,
-            white
+            TOTAL_SCORE_SCALE,
+            D3DCOLOR_ARGB(255, 255, 255, 255)
         );
 
-        // 2) SCORE label, centered directly below the total score.
-        constexpr char SCORE_LABEL_TEXT[] = "SCORE";
+        // Current combo trick names, left-aligned as a right-anchored list.
+        // The compact font is intentionally smaller than SanAnSkateas text.
+        constexpr float TRICK_TEXT_SCALE = 1.15f;
+        constexpr float TRICK_LINE_GAP = 3.0f;
+        constexpr float TRICK_LIST_GAP = 10.0f;
 
-        const float scoreLabelWidth = MeasureGameText(
-            SCORE_LABEL_TEXT,
-            SCORE_LABEL_SCALE_X,
-            SCORE_LABEL_SCALE_Y
-        );
-
-        const float scoreLabelY =
-            ringTopFont -
-            (SCORE_LABEL_SCALE_Y * 12.0f) -
-            TOP_STACK_GAP;
-
-        QueueGameText(
-            SCORE_LABEL_TEXT,
-            ringCenterXFont - scoreLabelWidth * 0.5f,
-            scoreLabelY,
-            SCORE_LABEL_SCALE_X,
-            SCORE_LABEL_SCALE_Y,
-            white
-        );
-
-        // 3) Multiplier in the transparent center of radardisc.
-        constexpr char MULTIPLIER_TEXT[] = "x1.5";
-
-        const float multiplierWidth = MeasureGameText(
-            MULTIPLIER_TEXT,
-            MULTIPLIER_SCALE_X,
-            MULTIPLIER_SCALE_Y
-        );
-
-        QueueGameText(
-            MULTIPLIER_TEXT,
-            ringCenterXFont - multiplierWidth * 0.5f,
-            ringCenterYFont - (MULTIPLIER_SCALE_Y * 6.0f),
-            MULTIPLIER_SCALE_X,
-            MULTIPLIER_SCALE_Y,
-            green
-        );
-
-        // 4) Current combo points centered below the ring.
-        constexpr char COMBO_POINTS_TEXT[] = "1,250";
-
-        const float comboPointsWidth = MeasureGameText(
-            COMBO_POINTS_TEXT,
-            COMBO_POINTS_SCALE_X,
-            COMBO_POINTS_SCALE_Y
-        );
-
-        QueueGameText(
-            COMBO_POINTS_TEXT,
-            ringCenterXFont - comboPointsWidth * 0.5f,
-            (ringY + RING_SIZE + 5.0f) * pixelToFontY,
-            COMBO_POINTS_SCALE_X,
-            COMBO_POINTS_SCALE_Y,
-            white
-        );
-
-        // 5) Trick names in a compact vertical list to the left.
         constexpr const char* TRICK_NAMES[] =
         {
             "KICKFLIP",
@@ -1083,38 +1089,32 @@ namespace TrickHUD
         constexpr int TRICK_COUNT =
             static_cast<int>(sizeof(TRICK_NAMES) / sizeof(TRICK_NAMES[0]));
 
-        constexpr float TRICK_LINE_HEIGHT =
-            (TRICK_SCALE_Y * 12.0f) + TRICK_LINE_GAP;
+        const float trickLineHeight =
+            7.0f * TRICK_TEXT_SCALE + TRICK_LINE_GAP;
 
         const float trickListHeight =
-            TRICK_COUNT * TRICK_LINE_HEIGHT - TRICK_LINE_GAP;
+            TRICK_COUNT * trickLineHeight - TRICK_LINE_GAP;
 
-        const float trickRightFont =
-            ringLeftFont - TRICK_LIST_GAP;
+        const float trickRight =
+            ringX - TRICK_LIST_GAP;
 
         const float trickStartY =
-            ringCenterYFont - trickListHeight * 0.5f;
+            ringCenterY - trickListHeight * 0.5f;
 
         for (int i = 0; i < TRICK_COUNT; ++i)
         {
-            const float trickWidth = MeasureGameText(
-                TRICK_NAMES[i],
-                TRICK_SCALE_X,
-                TRICK_SCALE_Y
-            );
+            const float textWidth =
+                GetBitmapTextWidth(TRICK_NAMES[i], TRICK_TEXT_SCALE);
 
-            QueueGameText(
+            DrawStyledText(
+                device,
                 TRICK_NAMES[i],
-                trickRightFont - trickWidth,
-                trickStartY + i * TRICK_LINE_HEIGHT,
-                TRICK_SCALE_X,
-                TRICK_SCALE_Y,
-                white
+                trickRight - textWidth,
+                trickStartY + i * trickLineHeight,
+                TRICK_TEXT_SCALE,
+                D3DCOLOR_ARGB(255, 255, 255, 255)
             );
         }
-
-        // Draw the queued labels with GTA's own font renderer.
-        DrawQueuedGameText();
 
         stateBlock->Apply();
         stateBlock->Release();

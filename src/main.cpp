@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -80,66 +82,79 @@ namespace TrickHUD
         float v;
     };
 
-    constexpr DWORD MAX_VERTICES = 8 * 5 * 7 * 6;
+    constexpr DWORD MAX_VERTICES = 64 * 5 * 7 * 6;
 
     // --------------------------------------------------------
-    // Simple original 5x7 bitmap font
+    // Original compact 5x7 bitmap font for HUD labels and values
     // --------------------------------------------------------
 
     const std::uint8_t* GetGlyph(char character)
     {
-        static constexpr std::uint8_t T[7] =
+        static constexpr std::uint8_t glyphs[][7] =
         {
-            31, 4, 4, 4, 4, 4, 4
+            // A-Z
+            { 14,17,17,31,17,17,17 }, // A
+            { 30,17,17,30,17,17,30 }, // B
+            { 14,17,16,16,16,17,14 }, // C
+            { 30,17,17,17,17,17,30 }, // D
+            { 31,16,16,30,16,16,31 }, // E
+            { 31,16,16,30,16,16,16 }, // F
+            { 14,17,16,23,17,17,15 }, // G
+            { 17,17,17,31,17,17,17 }, // H
+            { 31,4,4,4,4,4,31 },       // I
+            { 7,2,2,2,18,18,12 },      // J
+            { 17,18,20,24,20,18,17 }, // K
+            { 16,16,16,16,16,16,31 }, // L
+            { 17,27,21,21,17,17,17 }, // M
+            { 17,25,21,19,17,17,17 }, // N
+            { 14,17,17,17,17,17,14 }, // O
+            { 30,17,17,30,16,16,16 }, // P
+            { 14,17,17,17,21,18,13 }, // Q
+            { 30,17,17,30,20,18,17 }, // R
+            { 15,16,16,14,1,1,30 },   // S
+            { 31,4,4,4,4,4,4 },       // T
+            { 17,17,17,17,17,17,14 }, // U
+            { 17,17,17,17,17,10,4 },  // V
+            { 17,17,17,21,21,21,10 }, // W
+            { 17,17,10,4,10,17,17 },  // X
+            { 17,17,10,4,4,4,4 },     // Y
+            { 31,1,2,4,8,16,31 },     // Z
+
+            // 0-9
+            { 14,17,19,21,25,17,14 }, // 0
+            { 4,12,4,4,4,4,14 },      // 1
+            { 14,17,1,2,4,8,31 },     // 2
+            { 30,1,1,14,1,1,30 },     // 3
+            { 2,6,10,18,31,2,2 },     // 4
+            { 31,16,16,30,1,1,30 },   // 5
+            { 14,16,16,30,17,17,14 }, // 6
+            { 31,1,2,4,8,8,8 },       // 7
+            { 14,17,17,14,17,17,14 }, // 8
+            { 14,17,17,15,1,1,14 },   // 9
+
+            // Punctuation: colon, comma, period, hyphen
+            { 0,4,4,0,4,4,0 },        // :
+            { 0,0,0,0,4,4,8 },        // ,
+            { 0,0,0,0,0,6,6 },        // .
+            { 0,0,0,31,0,0,0 }        // -
         };
 
-        static constexpr std::uint8_t R[7] =
-        {
-            30, 17, 17, 30, 20, 18, 17
-        };
+        static constexpr char characters[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:,.-";
 
-        static constexpr std::uint8_t I[7] =
-        {
-            31, 4, 4, 4, 4, 4, 31
-        };
+        character = static_cast<char>(
+            std::toupper(static_cast<unsigned char>(character))
+        );
 
-        static constexpr std::uint8_t C[7] =
-        {
-            14, 17, 16, 16, 16, 17, 14
-        };
+        const char* found = std::strchr(characters, character);
 
-        static constexpr std::uint8_t K[7] =
-        {
-            17, 18, 20, 24, 20, 18, 17
-        };
+        if (!found)
+            return nullptr;
 
-        static constexpr std::uint8_t H[7] =
-        {
-            17, 17, 17, 31, 17, 17, 17
-        };
+        const std::size_t index =
+            static_cast<std::size_t>(found - characters);
 
-        static constexpr std::uint8_t U[7] =
-        {
-            17, 17, 17, 17, 17, 17, 14
-        };
-
-        static constexpr std::uint8_t D[7] =
-        {
-            30, 17, 17, 17, 17, 17, 30
-        };
-
-        switch (character)
-        {
-        case 'T': return T;
-        case 'R': return R;
-        case 'I': return I;
-        case 'C': return C;
-        case 'K': return K;
-        case 'H': return H;
-        case 'U': return U;
-        case 'D': return D;
-        default:  return nullptr;
-        }
+        return glyphs[index];
     }
 
     // --------------------------------------------------------
@@ -223,6 +238,38 @@ namespace TrickHUD
             vertices.data(),
             sizeof(Vertex)
         );
+    }
+
+    float GetBitmapTextWidth(const char* text, float scale)
+    {
+        if (!text || !*text)
+            return 0.0f;
+
+        return static_cast<float>(std::strlen(text)) * 6.0f * scale;
+    }
+
+    void DrawStyledText(
+        IDirect3DDevice9* device,
+        const char* text,
+        float x,
+        float y,
+        float scale,
+        D3DCOLOR color)
+    {
+        if (!device || !text)
+            return;
+
+        const D3DCOLOR shadow = D3DCOLOR_ARGB(175, 0, 0, 0);
+        const D3DCOLOR outline = D3DCOLOR_ARGB(255, 0, 0, 0);
+
+        DrawBitmapText(device, text, x, y, scale, shadow, 1.5f, 1.5f);
+
+        DrawBitmapText(device, text, x, y, scale, outline, -1.0f, 0.0f);
+        DrawBitmapText(device, text, x, y, scale, outline, 1.0f, 0.0f);
+        DrawBitmapText(device, text, x, y, scale, outline, 0.0f, -1.0f);
+        DrawBitmapText(device, text, x, y, scale, outline, 0.0f, 1.0f);
+
+        DrawBitmapText(device, text, x, y, scale, color);
     }
 
     // --------------------------------------------------------
@@ -924,7 +971,11 @@ namespace TrickHUD
         // Draw ring first.
         DrawTestRing(device, viewport);
 
-        // Original test text.
+        // ----------------------------------------------------
+        // Temporary layout preview.
+        // These values are visual placeholders, not live game data.
+        // ----------------------------------------------------
+
         device->SetTexture(0, nullptr);
 
         device->SetTextureStageState(
@@ -951,71 +1002,119 @@ namespace TrickHUD
             D3DTA_DIFFUSE
         );
 
-        constexpr float SCALE = 2.5f;
-
-        constexpr float TEXT_WIDTH = 47.0f * SCALE;
-        constexpr float TEXT_HEIGHT = 7.0f * SCALE;
-
-        constexpr float MARGIN_RIGHT = 28.0f;
-        constexpr float MARGIN_BOTTOM = 38.0f;
-
-        const float textX =
+        const float ringX =
             static_cast<float>(viewport.X + viewport.Width)
-            - MARGIN_RIGHT - TEXT_WIDTH;
+            - RING_MARGIN_RIGHT - RING_SIZE;
 
-        const float textY =
+        const float ringY =
             static_cast<float>(viewport.Y + viewport.Height)
-            - MARGIN_BOTTOM - TEXT_HEIGHT;
+            - RING_MARGIN_BOTTOM - RING_SIZE;
 
-        // Shadow.
-        DrawBitmapText(
+        const float ringCenterX = ringX + RING_SIZE * 0.5f;
+        const float ringCenterY = ringY + RING_SIZE * 0.5f;
+
+        // Multiplier inside the transparent center of radardisc.
+        constexpr char MULTIPLIER_TEXT[] = "X1.5";
+        constexpr float MULTIPLIER_SCALE = 1.35f;
+
+        const float multiplierX =
+            ringCenterX -
+            GetBitmapTextWidth(MULTIPLIER_TEXT, MULTIPLIER_SCALE) * 0.5f;
+
+        const float multiplierY =
+            ringCenterY - (7.0f * MULTIPLIER_SCALE) * 0.5f;
+
+        DrawStyledText(
             device,
-            "TRICK HUD",
-            textX,
-            textY,
-            SCALE,
-            D3DCOLOR_ARGB(180, 0, 0, 0),
-            2.0f,
-            2.0f
+            MULTIPLIER_TEXT,
+            multiplierX,
+            multiplierY,
+            MULTIPLIER_SCALE,
+            D3DCOLOR_ARGB(255, 53, 173, 77)
         );
 
-        // Black outline.
-        const D3DCOLOR outline =
-            D3DCOLOR_ARGB(255, 0, 0, 0);
+        // Current combo points below the ring.
+        constexpr char COMBO_POINTS_TEXT[] = "1,250";
+        constexpr float COMBO_POINTS_SCALE = 1.65f;
 
-        DrawBitmapText(
-            device, "TRICK HUD",
-            textX, textY, SCALE, outline,
-            -1.0f, 0.0f
-        );
+        const float comboPointsX =
+            ringCenterX -
+            GetBitmapTextWidth(COMBO_POINTS_TEXT, COMBO_POINTS_SCALE) * 0.5f;
 
-        DrawBitmapText(
-            device, "TRICK HUD",
-            textX, textY, SCALE, outline,
-            1.0f, 0.0f
-        );
+        const float comboPointsY =
+            ringY + RING_SIZE + 5.0f;
 
-        DrawBitmapText(
-            device, "TRICK HUD",
-            textX, textY, SCALE, outline,
-            0.0f, -1.0f
-        );
-
-        DrawBitmapText(
-            device, "TRICK HUD",
-            textX, textY, SCALE, outline,
-            0.0f, 1.0f
-        );
-
-        // Main text.
-        DrawBitmapText(
+        DrawStyledText(
             device,
-            "TRICK HUD",
-            textX,
-            textY,
-            SCALE,
+            COMBO_POINTS_TEXT,
+            comboPointsX,
+            comboPointsY,
+            COMBO_POINTS_SCALE,
             D3DCOLOR_ARGB(255, 255, 255, 255)
         );
+
+        // Total player score above the ring.
+        constexpr char TOTAL_SCORE_TEXT[] = "SCORE: 12,450";
+        constexpr float TOTAL_SCORE_SCALE = 1.15f;
+
+        const float totalScoreX =
+            ringCenterX -
+            GetBitmapTextWidth(TOTAL_SCORE_TEXT, TOTAL_SCORE_SCALE) * 0.5f;
+
+        const float totalScoreY =
+            ringY - (7.0f * TOTAL_SCORE_SCALE) - 5.0f;
+
+        DrawStyledText(
+            device,
+            TOTAL_SCORE_TEXT,
+            totalScoreX,
+            totalScoreY,
+            TOTAL_SCORE_SCALE,
+            D3DCOLOR_ARGB(255, 255, 255, 255)
+        );
+
+        // Current combo trick names, left-aligned as a right-anchored list.
+        // The compact font is intentionally smaller than SanAnSkateas text.
+        constexpr float TRICK_TEXT_SCALE = 1.15f;
+        constexpr float TRICK_LINE_GAP = 3.0f;
+        constexpr float TRICK_LIST_GAP = 10.0f;
+
+        constexpr const char* TRICK_NAMES[] =
+        {
+            "KICKFLIP",
+            "POP SHOVE-IT",
+            "MANUAL"
+        };
+
+        constexpr int TRICK_COUNT =
+            static_cast<int>(sizeof(TRICK_NAMES) / sizeof(TRICK_NAMES[0]));
+
+        const float trickLineHeight =
+            7.0f * TRICK_TEXT_SCALE + TRICK_LINE_GAP;
+
+        const float trickListHeight =
+            TRICK_COUNT * trickLineHeight - TRICK_LINE_GAP;
+
+        const float trickRight =
+            ringX - TRICK_LIST_GAP;
+
+        const float trickStartY =
+            ringCenterY - trickListHeight * 0.5f;
+
+        for (int i = 0; i < TRICK_COUNT; ++i)
+        {
+            const float textWidth =
+                GetBitmapTextWidth(TRICK_NAMES[i], TRICK_TEXT_SCALE);
+
+            DrawStyledText(
+                device,
+                TRICK_NAMES[i],
+                trickRight - textWidth,
+                trickStartY + i * trickLineHeight,
+                TRICK_TEXT_SCALE,
+                D3DCOLOR_ARGB(255, 255, 255, 255)
+            );
+        }
 
         stateBlock->Apply();
         stateBlock->Release();

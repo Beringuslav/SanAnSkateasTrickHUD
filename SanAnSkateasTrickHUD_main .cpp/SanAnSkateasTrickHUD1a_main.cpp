@@ -164,6 +164,10 @@ namespace TrickHUD
 
     bool PreviousJState = false;
 
+    // Tracks whether input was being sampled while GTA
+    // was the foreground process.
+    bool InputWasForeground = false;
+
     constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
 
     struct ControllerInputState
@@ -238,7 +242,49 @@ namespace TrickHUD
         );
     }
 
-    bool PollKeyboardToggle(bool allowToggle)
+    // --------------------------------------------------------
+    // Synchronize input states without generating a toggle.
+    //
+    // Called when GTA regains foreground focus. This prevents
+    // a button that was already held during the focus change
+    // from being interpreted as a fresh press.
+    // --------------------------------------------------------
+
+    void SynchronizeInputStates()
+    {
+        PreviousJState =
+            (GetAsyncKeyState('J') & 0x8000) != 0;
+
+        for (DWORD i = 0; i < ControllerStates.size(); ++i)
+        {
+            ControllerInputState& controller =
+                ControllerStates[i];
+
+            controller = {};
+
+            if (!XInputGetStateProc)
+                continue;
+
+            XINPUT_STATE state{};
+
+            const DWORD result =
+                XInputGetStateProc(i, &state);
+
+            if (result != ERROR_SUCCESS)
+                continue;
+
+            const WORD buttons =
+                state.Gamepad.wButtons;
+
+            controller.leftStickHeld =
+                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
+            controller.rightStickHeld =
+                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+        }
+    }
+
+    bool PollKeyboardToggle()
     {
         const bool held =
             (GetAsyncKeyState('J') & 0x8000) != 0;
@@ -248,17 +294,17 @@ namespace TrickHUD
 
         PreviousJState = held;
 
-        return allowToggle && pressed;
+        return pressed;
     }
 
-    bool PollControllerToggle(bool allowToggle)
+    bool PollControllerToggle()
     {
         if (!XInputGetStateProc)
             return false;
 
         const ULONGLONG now = GetTickCount64();
 
-        for (DWORD i = 0; i < 4; ++i)
+        for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
             XINPUT_STATE state{};
 
@@ -291,15 +337,6 @@ namespace TrickHUD
 
             controller.leftStickHeld = leftHeld;
             controller.rightStickHeld = rightHeld;
-
-            // Do not generate a toggle while the game
-            // is not the foreground process.
-            if (!allowToggle)
-            {
-                controller.leftStickPressedAt = 0;
-                controller.rightStickPressedAt = 0;
-                continue;
-            }
 
             if (leftPressed)
             {
@@ -349,6 +386,12 @@ namespace TrickHUD
         return false;
     }
 
+    void ResetInputStates()
+    {
+        PreviousJState = false;
+        ControllerStates = {};
+    }
+
     void ToggleSkateSession()
     {
         SkateSessionVisible = !SkateSessionVisible;
@@ -371,11 +414,44 @@ namespace TrickHUD
     {
         const bool foreground = IsGameForeground();
 
+        // GTA has lost foreground focus.
+        // Clear all input history so stale button states
+        // cannot create a delayed or accidental toggle.
+        if (!foreground)
+        {
+            if (InputWasForeground)
+            {
+                OutputDebugStringW(
+                    L"[SanAnSkateasTrickHUD] Game focus lost; input states reset.\n"
+                );
+            }
+
+            ResetInputStates();
+            InputWasForeground = false;
+
+            return;
+        }
+
+        // First frame after GTA regains focus:
+        // synchronize the current physical button states.
+        // Do not interpret already-held buttons as new presses.
+        if (!InputWasForeground)
+        {
+            SynchronizeInputStates();
+            InputWasForeground = true;
+
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Game focus regained; input states synchronized.\n"
+            );
+
+            return;
+        }
+
         const bool keyboardToggle =
-            PollKeyboardToggle(foreground);
+            PollKeyboardToggle();
 
         const bool controllerToggle =
-            PollControllerToggle(foreground);
+            PollControllerToggle();
 
         if (keyboardToggle || controllerToggle)
             ToggleSkateSession();

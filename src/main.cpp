@@ -1600,12 +1600,15 @@ namespace TrickHUD
 
         LoadTrickNames();
 
-        if (!InstallSkateApiHooks())
-        {
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Continuing without live SanAnSkateas API hooks.\n"
-            );
-        }
+        // DIAGNOSTIC BUILD:
+        // Do not load skate_ffi.dll and do not install any SanAnSkateas API hooks.
+        // This isolates the EndScene/HUD plugin from the skate session API.
+        // Live trick data (and therefore the HUD display) is intentionally unavailable
+        // in this test build. The purpose is only to verify whether board activation
+        // still crashes while this ASI is loaded.
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] Diagnostic mode: all skate_ffi API hooks are disabled.\n"
+        );
 
         if (!InstallEndSceneHook())
         {

@@ -249,26 +249,20 @@ namespace TrickHUD
             return false;
         }
 
-        // Keep the integration deliberately narrow: only observe the two
-        // data getters. No hooks are placed on sk_activate, sk_update*,
-        // sk_step, sk_suspend_input or sk_session_free.
+        // Diagnostic build: install only sk_score. The sk_feedback hook is
+        // deliberately disabled so the two API getters can be tested apart.
         const bool scoreOk = CreateApiHook(
             SkateApiModule, "sk_score",
             reinterpret_cast<void*>(&HookSkScore),
             reinterpret_cast<void**>(&OriginalSkScore));
 
-        const bool feedbackOk = CreateApiHook(
-            SkateApiModule, "sk_feedback",
-            reinterpret_cast<void*>(&HookSkFeedback),
-            reinterpret_cast<void**>(&OriginalSkFeedback));
-
-        if (!scoreOk || !feedbackOk)
+        if (!scoreOk)
         {
-            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install both read-only API hooks.\n");
+            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install sk_score hook.\n");
             return false;
         }
 
-        OutputDebugStringW(L"[SanAnSkateasTrickHUD] SanAnSkateas API hooks installed.\n");
+        OutputDebugStringW(L"[SanAnSkateasTrickHUD] Diagnostic sk_score hook installed.\n");
         return true;
     }
 
@@ -295,7 +289,7 @@ namespace TrickHUD
             SkateSessionActive = false;
 
         data.active = SkateSessionActive && recentlyUpdated;
-        data.valid = HaveLiveScore && HaveLiveFeedback;
+        data.valid = HaveLiveScore;
         data.score = LiveScore;
         data.feedback = LiveFeedback;
 

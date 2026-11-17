@@ -3,22 +3,18 @@
 #define NOMINMAX
 
 #include <Windows.h>
+#include <Xinput.h>
 #include <d3d9.h>
 #include <MinHook.h>
 
 #include <array>
 #include <cstdint>
-#include <cstddef>
 #include <vector>
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
-#include <cctype>
 #include <cstring>
-#include <cstdlib>
-#include <initializer_list>
-#include <string>
-#include <unordered_map>
+#include <cwchar>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -28,7 +24,7 @@
 // ============================================================
 // SanAnSkateasTrickHUD
 // Independent ASI plugin for GTA San Andreas 1.0 US (32-bit).
-// Independent HUD plugin. Reads live values through skate_ffi.dll exports.
+// Original implementation. No SanAnSkateas source code used.
 // ============================================================
 
 static_assert(sizeof(void*) == 4,
@@ -41,94 +37,101 @@ namespace TrickHUD
     constexpr unsigned int VERSION_PATCH = 0;
 
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
+    using DrawFontsFunction = void(__cdecl*)();
 
     EndSceneFunction OriginalEndScene = nullptr;
+    DrawFontsFunction OriginalDrawFonts = nullptr;
 
-    // --------------------------------------------------------
-    // SanAnSkateas runtime API
-    //
-    // The structures below mirror skate_ffi.h. We only observe the
-    // original DLL's exported calls; the original ASI and DLL are not
-    // patched or rebuilt by this plugin.
-    // --------------------------------------------------------
+    // GTA SA 1.0 US CFont addresses.
+    constexpr DWORD ADDRESS_CFONT_SET_SCALE = 0x719380;
+    constexpr DWORD ADDRESS_CFONT_SET_COLOR = 0x719430;
+    constexpr DWORD ADDRESS_CFONT_SET_STYLE = 0x719490;
+    constexpr DWORD ADDRESS_CFONT_SET_ALPHA = 0x719500;
+    constexpr DWORD ADDRESS_CFONT_SET_DROP_COLOR = 0x719510;
+    constexpr DWORD ADDRESS_CFONT_SET_SHADOW = 0x719570;
+    constexpr DWORD ADDRESS_CFONT_SET_EDGE = 0x719590;
+    constexpr DWORD ADDRESS_CFONT_SET_PROPORTIONAL = 0x7195B0;
+    constexpr DWORD ADDRESS_CFONT_SET_BACKGROUND = 0x7195C0;
+    constexpr DWORD ADDRESS_CFONT_SET_JUSTIFY = 0x719600;
+    constexpr DWORD ADDRESS_CFONT_SET_ORIENTATION = 0x719610;
+    constexpr DWORD ADDRESS_CFONT_GET_STRING_WIDTH = 0x71A0E0;
+    constexpr DWORD ADDRESS_CFONT_DRAW_FONTS = 0x71A210;
+    constexpr DWORD ADDRESS_CFONT_PRINT_STRING = 0x71A700;
 
-    struct SkSession;
-
-    struct SkControls
+    struct CRGBA
     {
-        std::uint16_t buttons;
-        std::uint8_t triggers[2];
-        std::int16_t left[2];
-        std::int16_t right[2];
+        unsigned char r;
+        unsigned char g;
+        unsigned char b;
+        unsigned char a;
     };
 
-    static_assert(sizeof(SkControls) == 12, "SkControls layout mismatch");
+    using SetScaleFunction = void(__cdecl*)(float, float);
+    using SetColorFunction = void(__cdecl*)(CRGBA);
+    using SetFontStyleFunction = void(__cdecl*)(short);
+    using SetAlphaFadeFunction = void(__cdecl*)(float);
+    using SetDropColorFunction = void(__cdecl*)(CRGBA);
+    using SetDropShadowPositionFunction = void(__cdecl*)(short);
+    using SetEdgeFunction = void(__cdecl*)(short);
+    using SetProportionalFunction = void(__cdecl*)(bool);
+    using SetBackgroundFunction = void(__cdecl*)(bool, bool);
+    using SetJustifyFunction = void(__cdecl*)(bool);
+    using SetOrientationFunction = void(__cdecl*)(unsigned char);
+    using GetStringWidthFunction = float(__cdecl*)(const char*, bool, bool);
+    using PrintStringFunction = void(__cdecl*)(float, float, const char*);
 
-    struct SkFeedback
-    {
-        std::uint32_t state;
-        std::uint32_t wheels;
-        float board_velocity[3];
-        float board_spin[3];
-        float rider_velocity[3];
-        std::uint32_t pops, landings, grinds, bails;
-        float pop_speed;
-        float landing_speed;
-        float bail_speed;
-        std::uint32_t landing_grade;
-        float brake;
-        std::uint32_t dismounts;
-        std::uint32_t bail_checks[2];
-        std::uint32_t bail_first_check;
-    };
+    constexpr unsigned char FONT_ALIGN_CENTER = 0;
+    constexpr unsigned char FONT_ALIGN_LEFT = 1;
+    constexpr unsigned char FONT_ALIGN_RIGHT = 2;
 
-    struct SkScore
-    {
-        char trick[64];
-        std::uint32_t tricks;
-        std::uint32_t converts;
-        std::uint32_t sequences;
-        std::uint32_t bails;
-        std::uint32_t banks;
-        std::uint32_t stance;
-        std::int32_t sequence_active;
-        float sequence;
-        float line;
-        float total;
-        float multiplier;
-        float line_time;
-        float last_reward;
-        float banked;
-    };
+    constexpr short FONT_GOTHIC = 0;
 
-    static_assert(sizeof(SkFeedback) == 96, "SkFeedback layout mismatch");
-    static_assert(sizeof(SkScore) == 120, "SkScore layout mismatch");
+    SetScaleFunction CFontSetScale =
+        reinterpret_cast<SetScaleFunction>(ADDRESS_CFONT_SET_SCALE);
 
-    // We deliberately hook only the two read-only data functions.
-    // Hooking lifecycle/update functions (activate, update, suspend, free)
-    // is unnecessary for the HUD and can interfere with the game-thread
-    // activation path on which SanAnSkateas starts the board.
-    using SkateScoreFn = int(__cdecl*)(SkSession*, SkScore*);
-    using SkateFeedbackFn = int(__cdecl*)(SkSession*, SkFeedback*);
+    SetColorFunction CFontSetColor =
+        reinterpret_cast<SetColorFunction>(ADDRESS_CFONT_SET_COLOR);
 
-    SkateScoreFn OriginalSkScore = nullptr;
-    SkateFeedbackFn OriginalSkFeedback = nullptr;
+    SetFontStyleFunction CFontSetFontStyle =
+        reinterpret_cast<SetFontStyleFunction>(ADDRESS_CFONT_SET_STYLE);
 
-    HMODULE SkateApiModule = nullptr;
-    SkSession* TrackedSession = nullptr;
-    SRWLOCK SkateDataLock = SRWLOCK_INIT;
-    SkScore LiveScore{};
-    SkFeedback LiveFeedback{};
-    bool HaveLiveScore = false;
-    bool HaveLiveFeedback = false;
-    bool SkateSessionActive = false;
-    ULONGLONG LastApiDataTick = 0;
+    SetAlphaFadeFunction CFontSetAlphaFade =
+        reinterpret_cast<SetAlphaFadeFunction>(ADDRESS_CFONT_SET_ALPHA);
+
+    SetDropColorFunction CFontSetDropColor =
+        reinterpret_cast<SetDropColorFunction>(ADDRESS_CFONT_SET_DROP_COLOR);
+
+    SetDropShadowPositionFunction CFontSetDropShadow =
+        reinterpret_cast<SetDropShadowPositionFunction>(ADDRESS_CFONT_SET_SHADOW);
+
+    SetEdgeFunction CFontSetEdge =
+        reinterpret_cast<SetEdgeFunction>(ADDRESS_CFONT_SET_EDGE);
+
+    SetProportionalFunction CFontSetProportional =
+        reinterpret_cast<SetProportionalFunction>(ADDRESS_CFONT_SET_PROPORTIONAL);
+
+    SetBackgroundFunction CFontSetBackground =
+        reinterpret_cast<SetBackgroundFunction>(ADDRESS_CFONT_SET_BACKGROUND);
+
+    SetJustifyFunction CFontSetJustify =
+        reinterpret_cast<SetJustifyFunction>(ADDRESS_CFONT_SET_JUSTIFY);
+
+    SetOrientationFunction CFontSetOrientation =
+        reinterpret_cast<SetOrientationFunction>(ADDRESS_CFONT_SET_ORIENTATION);
+
+    GetStringWidthFunction CFontGetStringWidth =
+        reinterpret_cast<GetStringWidthFunction>(ADDRESS_CFONT_GET_STRING_WIDTH);
+
+    PrintStringFunction CFontPrintString =
+        reinterpret_cast<PrintStringFunction>(ADDRESS_CFONT_PRINT_STRING);
 
     // --------------------------------------------------------
     // HUD configuration
     // --------------------------------------------------------
 
-    constexpr float RING_SIZE = 112.0f;
+    constexpr float TEST_PROGRESS = 0.68f;
+
+    constexpr float RING_SIZE = 128.0f;
     constexpr float RING_MARGIN_RIGHT = 28.0f;
     constexpr float RING_MARGIN_BOTTOM = 65.0f;
 
@@ -141,364 +144,317 @@ namespace TrickHUD
         D3DCOLOR_ARGB(150, 13, 47, 25);
 
     // --------------------------------------------------------
-    // Runtime API data hooks
+    // Skate session input detection
+    // --------------------------------------------------------
     //
-    // Session state is inferred from the normal score/feedback reads
-    // made by SanAnSkateas while its HUD/update loop is running. We do not
-    // intercept activation, update, suspend or destruction calls.
+    // This plugin mirrors the original toggle inputs:
+    // J or L3 + R3.
+    //
+    // It does not directly access the original mod's
+    // internal g_skate.active variable.
     // --------------------------------------------------------
 
-    void BeginTrackingSessionIfNeeded(SkSession* session)
+    using XInputGetStateFunction =
+        DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+
+    HMODULE XInputModule = nullptr;
+    XInputGetStateFunction XInputGetStateProc = nullptr;
+
+    bool SkateSessionVisible = false;
+
+    bool PreviousJState = false;
+
+    // Tracks whether input was being sampled while GTA
+    // was the foreground process.
+    bool InputWasForeground = false;
+
+    constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
+
+    struct ControllerInputState
     {
-        if (TrackedSession != session)
-        {
-            TrackedSession = session;
-            LiveScore = SkScore{};
-            LiveFeedback = SkFeedback{};
-            HaveLiveScore = false;
-            HaveLiveFeedback = false;
-        }
+        bool leftStickHeld = false;
+        bool rightStickHeld = false;
 
-        SkateSessionActive = true;
-        LastApiDataTick = GetTickCount64();
-    }
-
-    int __cdecl HookSkScore(SkSession* session, SkScore* out)
-    {
-        const int result = OriginalSkScore ? OriginalSkScore(session, out) : -1;
-        if (result >= 0 && out && session)
-        {
-            AcquireSRWLockExclusive(&SkateDataLock);
-            BeginTrackingSessionIfNeeded(session);
-            LiveScore = *out;
-            HaveLiveScore = true;
-            ReleaseSRWLockExclusive(&SkateDataLock);
-        }
-        return result;
-    }
-
-    int __cdecl HookSkFeedback(SkSession* session, SkFeedback* out)
-    {
-        const int result = OriginalSkFeedback
-            ? OriginalSkFeedback(session, out)
-            : -1;
-        if (result >= 0 && out && session)
-        {
-            AcquireSRWLockExclusive(&SkateDataLock);
-            BeginTrackingSessionIfNeeded(session);
-            LiveFeedback = *out;
-            HaveLiveFeedback = true;
-            ReleaseSRWLockExclusive(&SkateDataLock);
-        }
-        return result;
-    }
-
-    bool BuildSkateApiPath(wchar_t* output, DWORD outputSize)
-    {
-        if (!output || outputSize == 0)
-            return false;
-
-        DWORD length = GetModuleFileNameW(nullptr, output, outputSize);
-        if (length == 0 || length >= outputSize)
-            return false;
-
-        wchar_t* slash = wcsrchr(output, L'\\');
-        if (!slash)
-            return false;
-
-        *(slash + 1) = L'\0';
-        return wcscat_s(output, outputSize, L"SanAnskateas\\skate_ffi.dll") == 0;
-    }
-
-    bool CreateApiHook(HMODULE module, const char* name, void* detour, void** original)
-    {
-        FARPROC address = GetProcAddress(module, name);
-        if (!address)
-        {
-            char message[256]{};
-            sprintf_s(message, "[SanAnSkateasTrickHUD] Missing API export: %s\n", name);
-            OutputDebugStringA(message);
-            return false;
-        }
-
-        MH_STATUS status = MH_CreateHook(
-            reinterpret_cast<void*>(address),
-            detour,
-            original
-        );
-
-        // Do not treat an existing MinHook entry as ours: in that case
-        // MinHook does not give us a valid original trampoline pointer.
-        if (status != MH_OK)
-            return false;
-
-        status = MH_EnableHook(reinterpret_cast<void*>(address));
-        return status == MH_OK;
-    }
-
-    bool InstallSkateApiHooks()
-    {
-        wchar_t path[MAX_PATH]{};
-        if (!BuildSkateApiPath(path, MAX_PATH))
-            return false;
-
-        SkateApiModule = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!SkateApiModule)
-        {
-            OutputDebugStringW(L"[SanAnSkateasTrickHUD] skate_ffi.dll not found; live HUD data unavailable.\n");
-            return false;
-        }
-
-        // Diagnostic build: install only sk_score. The sk_feedback hook is
-        // deliberately disabled so the two API getters can be tested apart.
-        const bool scoreOk = CreateApiHook(
-            SkateApiModule, "sk_score",
-            reinterpret_cast<void*>(&HookSkScore),
-            reinterpret_cast<void**>(&OriginalSkScore));
-
-        if (!scoreOk)
-        {
-            OutputDebugStringW(L"[SanAnSkateasTrickHUD] Could not install sk_score hook.\n");
-            return false;
-        }
-
-        OutputDebugStringW(L"[SanAnSkateasTrickHUD] Diagnostic sk_score hook installed.\n");
-        return true;
-    }
-
-    struct LiveHudData
-    {
-        SkScore score{};
-        SkFeedback feedback{};
-        bool active = false;
-        bool valid = false;
+        ULONGLONG leftStickPressedAt = 0;
+        ULONGLONG rightStickPressedAt = 0;
     };
 
-    bool GetLiveHudData(LiveHudData& data)
+    std::array<ControllerInputState, 4> ControllerStates{};
+
+    bool IsGameForeground()
     {
-        AcquireSRWLockExclusive(&SkateDataLock);
+        HWND foreground = GetForegroundWindow();
+
+        if (!foreground)
+            return false;
+
+        DWORD processId = 0;
+
+        GetWindowThreadProcessId(
+            foreground,
+            &processId
+        );
+
+        return processId == GetCurrentProcessId();
+    }
+
+    void InitializeXInput()
+    {
+        if (XInputGetStateProc)
+            return;
+
+        const wchar_t* dllNames[] =
+        {
+            L"xinput1_4.dll",
+            L"xinput1_3.dll",
+            L"xinput9_1_0.dll"
+        };
+
+        for (const wchar_t* dllName : dllNames)
+        {
+            HMODULE module = LoadLibraryW(dllName);
+
+            if (!module)
+                continue;
+
+            auto getState =
+                reinterpret_cast<XInputGetStateFunction>(
+                    GetProcAddress(module, "XInputGetState")
+                );
+
+            if (getState)
+            {
+                XInputModule = module;
+                XInputGetStateProc = getState;
+
+                OutputDebugStringW(
+                    L"[SanAnSkateasTrickHUD] XInput initialized.\n"
+                );
+
+                return;
+            }
+
+            FreeLibrary(module);
+        }
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] XInput unavailable.\n"
+        );
+    }
+
+    // --------------------------------------------------------
+    // Synchronize input states without generating a toggle.
+    //
+    // Called when GTA regains foreground focus. This prevents
+    // a button that was already held during the focus change
+    // from being interpreted as a fresh press.
+    // --------------------------------------------------------
+
+    void SynchronizeInputStates()
+    {
+        PreviousJState =
+            (GetAsyncKeyState('J') & 0x8000) != 0;
+
+        for (DWORD i = 0; i < ControllerStates.size(); ++i)
+        {
+            ControllerInputState& controller =
+                ControllerStates[i];
+
+            controller = {};
+
+            if (!XInputGetStateProc)
+                continue;
+
+            XINPUT_STATE state{};
+
+            const DWORD result =
+                XInputGetStateProc(i, &state);
+
+            if (result != ERROR_SUCCESS)
+                continue;
+
+            const WORD buttons =
+                state.Gamepad.wButtons;
+
+            controller.leftStickHeld =
+                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
+            controller.rightStickHeld =
+                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+        }
+    }
+
+    bool PollKeyboardToggle()
+    {
+        const bool held =
+            (GetAsyncKeyState('J') & 0x8000) != 0;
+
+        const bool pressed =
+            held && !PreviousJState;
+
+        PreviousJState = held;
+
+        return pressed;
+    }
+
+    bool PollControllerToggle()
+    {
+        if (!XInputGetStateProc)
+            return false;
 
         const ULONGLONG now = GetTickCount64();
-        const bool recentlyUpdated = LastApiDataTick != 0 &&
-            (now - LastApiDataTick) <= 1200;
 
-        // The original mod stops requesting score/feedback after Stop().
-        // A temporary pause/menu may also stop requests; in that case the
-        // HUD simply hides until SanAnSkateas resumes its normal update loop.
-        if (!recentlyUpdated)
-            SkateSessionActive = false;
-
-        data.active = SkateSessionActive && recentlyUpdated;
-        data.valid = HaveLiveScore;
-        data.score = LiveScore;
-        data.feedback = LiveFeedback;
-
-        ReleaseSRWLockExclusive(&SkateDataLock);
-        return data.active && data.valid;
-    }
-
-    // --------------------------------------------------------
-    // Live HUD display data
-    // --------------------------------------------------------
-
-    std::vector<std::string> TrickFeed;
-    std::unordered_map<std::uint32_t, std::string> TrickNameTable;
-    SkScore PreviousDisplayScore{};
-    bool HavePreviousDisplayScore = false;
-    ULONGLONG TrickFeedExpireAt = 0;
-
-    std::string FormatPoints(float value)
-    {
-        long long points = static_cast<long long>(std::llround(std::max(0.0f, value)));
-        std::string digits = std::to_string(points);
-        std::string formatted;
-        formatted.reserve(digits.size() + digits.size() / 3);
-        for (size_t i = 0; i < digits.size(); ++i)
+        for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
-            if (i > 0 && (digits.size() - i) % 3 == 0)
-                formatted.push_back(',');
-            formatted.push_back(digits[i]);
+            XINPUT_STATE state{};
+
+            const DWORD result =
+                XInputGetStateProc(i, &state);
+
+            ControllerInputState& controller =
+                ControllerStates[i];
+
+            if (result != ERROR_SUCCESS)
+            {
+                controller = {};
+                continue;
+            }
+
+            const WORD buttons =
+                state.Gamepad.wButtons;
+
+            const bool leftHeld =
+                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
+            const bool rightHeld =
+                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+
+            const bool leftPressed =
+                leftHeld && !controller.leftStickHeld;
+
+            const bool rightPressed =
+                rightHeld && !controller.rightStickHeld;
+
+            controller.leftStickHeld = leftHeld;
+            controller.rightStickHeld = rightHeld;
+
+            if (leftPressed)
+            {
+                controller.leftStickPressedAt = now;
+
+                if (controller.rightStickPressedAt != 0 &&
+                    now - controller.rightStickPressedAt <=
+                    STICK_COMBO_WINDOW_MS)
+                {
+                    controller.leftStickPressedAt = 0;
+                    controller.rightStickPressedAt = 0;
+
+                    return true;
+                }
+            }
+
+            if (rightPressed)
+            {
+                controller.rightStickPressedAt = now;
+
+                if (controller.leftStickPressedAt != 0 &&
+                    now - controller.leftStickPressedAt <=
+                    STICK_COMBO_WINDOW_MS)
+                {
+                    controller.leftStickPressedAt = 0;
+                    controller.rightStickPressedAt = 0;
+
+                    return true;
+                }
+            }
+
+            if (controller.leftStickPressedAt != 0 &&
+                now - controller.leftStickPressedAt >
+                STICK_COMBO_WINDOW_MS)
+            {
+                controller.leftStickPressedAt = 0;
+            }
+
+            if (controller.rightStickPressedAt != 0 &&
+                now - controller.rightStickPressedAt >
+                STICK_COMBO_WINDOW_MS)
+            {
+                controller.rightStickPressedAt = 0;
+            }
         }
-        return formatted;
+
+        return false;
     }
 
-    std::uint32_t EaHash(const char* text)
+    void ResetInputStates()
     {
-        std::uint32_t hash = 0xFFFFFFFFu;
-        if (text)
-        {
-            for (; *text; ++text)
-                hash = hash * 33u + static_cast<std::uint8_t>(*text);
-        }
-        return hash;
+        PreviousJState = false;
+        ControllerStates = {};
     }
 
-    void LoadTrickNames()
+    void ToggleSkateSession()
     {
-        wchar_t gamePath[MAX_PATH]{};
-        DWORD length = GetModuleFileNameW(nullptr, gamePath, MAX_PATH);
-        if (length == 0 || length >= MAX_PATH)
-            return;
+        SkateSessionVisible = !SkateSessionVisible;
 
-        wchar_t* slash = wcsrchr(gamePath, L'\\');
-        if (!slash)
-            return;
-        *(slash + 1) = L'\0';
-
-        wchar_t audioDir[MAX_PATH]{};
-        wchar_t iniPath[MAX_PATH]{};
-        wcscpy_s(iniPath, gamePath);
-        if (wcscat_s(iniPath, L"SanAnskateas.ini") != 0)
-            return;
-
-        GetPrivateProfileStringW(
-            L"Skate", L"AudioDir", L"SanAnskateas\\skate-audio",
-            audioDir, MAX_PATH, iniPath);
-
-        wchar_t fullPath[MAX_PATH]{};
-        if (audioDir[0] && audioDir[1] == L':')
+        if (SkateSessionVisible)
         {
-            wcscpy_s(fullPath, audioDir);
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Skate session ON.\n"
+            );
         }
         else
         {
-            wcscpy_s(fullPath, gamePath);
-            if (wcscat_s(fullPath, audioDir) != 0)
-                return;
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Skate session OFF.\n"
+            );
         }
-        if (wcscat_s(fullPath, L"\\trick-names.txt") != 0)
-            return;
-
-        FILE* file = nullptr;
-        if (_wfopen_s(&file, fullPath, L"rb") != 0 || !file)
-            return;
-
-        char line[1024]{};
-        while (fgets(line, sizeof(line), file))
-        {
-            size_t length = std::strlen(line);
-            while (length && (line[length - 1] == '\r' || line[length - 1] == '\n'))
-                line[--length] = '\0';
-
-            char* tab = std::strchr(line, '\t');
-            if (tab == line + 8)
-            {
-                *tab = '\0';
-                const std::uint32_t hash = static_cast<std::uint32_t>(
-                    std::strtoul(line, nullptr, 16));
-                TrickNameTable[hash] = tab + 1;
-            }
-        }
-        fclose(file);
-
-        OutputDebugStringW(
-            TrickNameTable.empty()
-                ? L"[SanAnSkateasTrickHUD] Trick-name table not found; using readable key names.\n"
-                : L"[SanAnSkateasTrickHUD] Skate 3 trick-name table loaded.\n");
     }
 
-    std::string MakeTrickName(const char* key, std::uint32_t stance)
+    void UpdateSkateSession()
     {
-        std::string name;
-        if (key && key[0])
-        {
-            const auto found = TrickNameTable.find(EaHash(key));
-            if (found != TrickNameTable.end())
-                name = found->second;
+        const bool foreground = IsGameForeground();
 
-            if (name.empty())
-                name = key;
-            for (const char* prefix : { "ID_TRICK_", "ID_", "TRICK_" })
+        // GTA has lost foreground focus.
+        // Clear all input history so stale button states
+        // cannot create a delayed or accidental toggle.
+        if (!foreground)
+        {
+            if (InputWasForeground)
             {
-                const size_t prefixLength = std::strlen(prefix);
-                if (name.compare(0, prefixLength, prefix) == 0)
-                {
-                    name.erase(0, prefixLength);
-                    break;
-                }
+                OutputDebugStringW(
+                    L"[SanAnSkateasTrickHUD] Game focus lost; input states reset.\n"
+                );
             }
 
-            bool wordStart = true;
-            std::string readable;
-            readable.reserve(name.size() + 8);
-            for (char c : name)
-            {
-                if (c == '_')
-                {
-                    readable.push_back(' ');
-                    wordStart = true;
-                }
-                else
-                {
-                    readable.push_back(wordStart
-                        ? static_cast<char>(std::toupper(static_cast<unsigned char>(c)))
-                        : static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-                    wordStart = false;
-                }
-            }
-            name.swap(readable);
-        }
+            ResetInputStates();
+            InputWasForeground = false;
 
-        if (name.empty())
-            name = "Trick";
-
-        if ((stance & 2) && name.compare(0, 5, "Fakie") != 0)
-            name = "Fakie " + name;
-        else if ((stance & 1) && name.compare(0, 6, "Switch") != 0)
-            name = "Switch " + name;
-
-        return name;
-    }
-
-    void UpdateTrickFeed(const LiveHudData& live)
-    {
-        const SkScore& score = live.score;
-        const ULONGLONG now = GetTickCount64();
-
-        if (!HavePreviousDisplayScore || score.total + 0.5f < PreviousDisplayScore.total ||
-            score.tricks < PreviousDisplayScore.tricks)
-        {
-            TrickFeed.clear();
-            TrickFeedExpireAt = 0;
-            PreviousDisplayScore = score;
-            HavePreviousDisplayScore = true;
             return;
         }
 
-        const bool converted = score.converts != PreviousDisplayScore.converts;
-        const bool newTrick = score.tricks != PreviousDisplayScore.tricks;
-        const std::string currentName = MakeTrickName(score.trick, score.stance);
-
-        if (converted && !TrickFeed.empty())
-            TrickFeed.back() = currentName;
-
-        if (newTrick)
+        // First frame after GTA regains focus:
+        // synchronize the current physical button states.
+        // Do not interpret already-held buttons as new presses.
+        if (!InputWasForeground)
         {
-            if (!(converted && !TrickFeed.empty() && TrickFeed.back() == currentName))
-                TrickFeed.push_back(currentName);
-            while (TrickFeed.size() > 8)
-                TrickFeed.erase(TrickFeed.begin());
+            SynchronizeInputStates();
+            InputWasForeground = true;
+
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Game focus regained; input states synchronized.\n"
+            );
+
+            return;
         }
 
-        const bool running = score.sequence_active != 0 || score.line_time > 0.0f;
-        if (running)
-            TrickFeedExpireAt = 0;
-        else if (PreviousDisplayScore.line_time > 0.0f && score.line_time <= 0.0f)
-            TrickFeedExpireAt = now + 2500;
+        const bool keyboardToggle =
+            PollKeyboardToggle();
 
-        if (live.feedback.state == 300 || score.bails != PreviousDisplayScore.bails)
-        {
-            TrickFeed.clear();
-            TrickFeedExpireAt = now + 900;
-        }
+        const bool controllerToggle =
+            PollControllerToggle();
 
-        if (!running && TrickFeedExpireAt != 0 && now > TrickFeedExpireAt)
-        {
-            TrickFeed.clear();
-            TrickFeedExpireAt = 0;
-        }
-
-        PreviousDisplayScore = score;
+        if (keyboardToggle || controllerToggle)
+            ToggleSkateSession();
     }
 
     // --------------------------------------------------------
@@ -508,7 +464,8 @@ namespace TrickHUD
     IDirect3DTexture9* RingTexture = nullptr;
     IDirect3DDevice9* TextureDevice = nullptr;
 
-    bool TextureLoadAttempted = false;
+    D3DVIEWPORT9 LastViewport{};
+    bool HasLastViewport = false;
 
     // --------------------------------------------------------
     // 2D vertex format
@@ -524,160 +481,6 @@ namespace TrickHUD
         float u;
         float v;
     };
-
-    // --------------------------------------------------------
-    // Native GTA San Andreas font interface (GTA SA 1.0 US)
-    //
-    // These wrappers call the game's own CFont routines. No
-    // third-party font renderer or copied mod implementation.
-    // --------------------------------------------------------
-
-    struct GameRGBA
-    {
-        unsigned char r;
-        unsigned char g;
-        unsigned char b;
-        unsigned char a;
-    };
-
-    using FontSetScaleFn = void(__cdecl*)(float, float);
-    using FontSetColorFn = void(__cdecl*)(GameRGBA);
-    using FontSetStyleFn = void(__cdecl*)(short);
-    using FontSetAlphaFadeFn = void(__cdecl*)(float);
-    using FontSetDropColorFn = void(__cdecl*)(GameRGBA);
-    using FontSetDropShadowFn = void(__cdecl*)(short);
-    using FontSetEdgeFn = void(__cdecl*)(short);
-    using FontSetProportionalFn = void(__cdecl*)(bool);
-    using FontSetBackgroundFn = void(__cdecl*)(bool, bool);
-    using FontSetJustifyFn = void(__cdecl*)(bool);
-    using FontSetOrientationFn = void(__cdecl*)(unsigned char);
-    using FontSetWrapXFn = void(__cdecl*)(float);
-    using FontGetStringWidthFn = float(__cdecl*)(const char*, bool, bool);
-    using FontPrintStringFn = void(__cdecl*)(float, float, const char*);
-    using FontDrawFontsFn = void(__cdecl*)();
-
-    constexpr DWORD ADDRESS_FONT_SET_SCALE = 0x719380;
-    constexpr DWORD ADDRESS_FONT_SET_COLOR = 0x719430;
-    constexpr DWORD ADDRESS_FONT_SET_STYLE = 0x719490;
-    constexpr DWORD ADDRESS_FONT_SET_ALPHA_FADE = 0x719500;
-    constexpr DWORD ADDRESS_FONT_SET_DROP_COLOR = 0x719510;
-    constexpr DWORD ADDRESS_FONT_SET_DROP_SHADOW = 0x719570;
-    constexpr DWORD ADDRESS_FONT_SET_EDGE = 0x719590;
-    constexpr DWORD ADDRESS_FONT_SET_PROPORTIONAL = 0x7195B0;
-    constexpr DWORD ADDRESS_FONT_SET_BACKGROUND = 0x7195C0;
-    constexpr DWORD ADDRESS_FONT_SET_JUSTIFY = 0x719600;
-    constexpr DWORD ADDRESS_FONT_SET_ORIENTATION = 0x719610;
-    constexpr DWORD ADDRESS_FONT_SET_WRAP_X = 0x7194D0;
-    constexpr DWORD ADDRESS_FONT_GET_STRING_WIDTH = 0x71A0E0;
-    constexpr DWORD ADDRESS_FONT_PRINT_STRING = 0x71A700;
-    constexpr DWORD ADDRESS_FONT_DRAW_FONTS = 0x71A210;
-
-    constexpr short GTA_FONT_GOTHIC = 0;
-    constexpr unsigned char GTA_FONT_ALIGN_LEFT = 1;
-
-    // GTA's 2D font coordinate space is 640x448. The ring is drawn
-    // in the D3D viewport, so positions are converted before printing.
-    constexpr float GTA_FONT_SCREEN_WIDTH = 640.0f;
-    constexpr float GTA_FONT_SCREEN_HEIGHT = 448.0f;
-
-    template <typename Function>
-    Function GetGameFunction(DWORD address)
-    {
-        return reinterpret_cast<Function>(address);
-    }
-
-    float MeasureGameText(const char* text, float scaleX, float scaleY)
-    {
-        if (!text || !*text)
-            return 0.0f;
-
-        const auto setStyle =
-            GetGameFunction<FontSetStyleFn>(ADDRESS_FONT_SET_STYLE);
-        const auto setScale =
-            GetGameFunction<FontSetScaleFn>(ADDRESS_FONT_SET_SCALE);
-        const auto setProportional =
-            GetGameFunction<FontSetProportionalFn>(ADDRESS_FONT_SET_PROPORTIONAL);
-        const auto getWidth =
-            GetGameFunction<FontGetStringWidthFn>(ADDRESS_FONT_GET_STRING_WIDTH);
-
-        setStyle(GTA_FONT_GOTHIC);
-        setScale(scaleX, scaleY);
-        setProportional(true);
-
-        return getWidth(text, true, false);
-    }
-
-    void QueueGameText(
-        const char* text,
-        float x,
-        float y,
-        float scaleX,
-        float scaleY,
-        GameRGBA color)
-    {
-        if (!text || !*text)
-            return;
-
-        GetGameFunction<FontSetStyleFn>(
-            ADDRESS_FONT_SET_STYLE)(GTA_FONT_GOTHIC);
-
-        GetGameFunction<FontSetScaleFn>(
-            ADDRESS_FONT_SET_SCALE)(scaleX, scaleY);
-
-        GetGameFunction<FontSetColorFn>(
-            ADDRESS_FONT_SET_COLOR)(color);
-
-        GetGameFunction<FontSetAlphaFadeFn>(
-            ADDRESS_FONT_SET_ALPHA_FADE)(255.0f);
-
-        GetGameFunction<FontSetDropColorFn>(
-            ADDRESS_FONT_SET_DROP_COLOR)(
-                GameRGBA{ 0, 0, 0, 255 });
-
-        GetGameFunction<FontSetDropShadowFn>(
-            ADDRESS_FONT_SET_DROP_SHADOW)(1);
-
-        GetGameFunction<FontSetEdgeFn>(
-            ADDRESS_FONT_SET_EDGE)(1);
-
-        GetGameFunction<FontSetProportionalFn>(
-            ADDRESS_FONT_SET_PROPORTIONAL)(true);
-
-        GetGameFunction<FontSetBackgroundFn>(
-            ADDRESS_FONT_SET_BACKGROUND)(false, false);
-
-        GetGameFunction<FontSetJustifyFn>(
-            ADDRESS_FONT_SET_JUSTIFY)(false);
-
-        GetGameFunction<FontSetOrientationFn>(
-            ADDRESS_FONT_SET_ORIENTATION)(GTA_FONT_ALIGN_LEFT);
-
-        GetGameFunction<FontSetWrapXFn>(
-            ADDRESS_FONT_SET_WRAP_X)(GTA_FONT_SCREEN_WIDTH);
-
-        GetGameFunction<FontPrintStringFn>(
-            ADDRESS_FONT_PRINT_STRING)(x, y, text);
-    }
-
-    void DrawQueuedGameText()
-    {
-        // Flush the GTA CFont queue after the ring has been drawn.
-        GetGameFunction<FontDrawFontsFn>(
-            ADDRESS_FONT_DRAW_FONTS)();
-
-        // Leave predictable font state for the game's next frame.
-        GetGameFunction<FontSetEdgeFn>(
-            ADDRESS_FONT_SET_EDGE)(0);
-
-        GetGameFunction<FontSetDropShadowFn>(
-            ADDRESS_FONT_SET_DROP_SHADOW)(0);
-
-        GetGameFunction<FontSetBackgroundFn>(
-            ADDRESS_FONT_SET_BACKGROUND)(false, false);
-
-        GetGameFunction<FontSetJustifyFn>(
-            ADDRESS_FONT_SET_JUSTIFY)(false);
-    }
 
     // --------------------------------------------------------
     // Find game directory and external texture
@@ -717,13 +520,6 @@ namespace TrickHUD
 
     // --------------------------------------------------------
     // Convert PNG luminance into a texture alpha mask
-    //
-    // Supports:
-    // - Bright ring on dark background.
-    // - Dark ring on bright background.
-    // - Ring with transparent background.
-    //
-    // RGB color is supplied later by Direct3D vertex tint.
     // --------------------------------------------------------
 
     bool CreateRingTexture(
@@ -760,7 +556,6 @@ namespace TrickHUD
             return false;
         }
 
-        // Inspect image corners to determine mask polarity.
         unsigned int cornerLuminance = 0;
         unsigned int validCorners = 0;
 
@@ -785,8 +580,8 @@ namespace TrickHUD
 
             const unsigned int luminance =
                 (pixel[0] * 299u +
-                 pixel[1] * 587u +
-                 pixel[2] * 114u) / 1000u;
+                    pixel[1] * 587u +
+                    pixel[2] * 114u) / 1000u;
 
             cornerLuminance += luminance;
             ++validCorners;
@@ -852,8 +647,8 @@ namespace TrickHUD
 
                 const unsigned int luminance =
                     (source[0] * 299u +
-                     source[1] * 587u +
-                     source[2] * 114u) / 1000u;
+                        source[1] * 587u +
+                        source[2] * 114u) / 1000u;
 
                 const unsigned int mask =
                     invertMask
@@ -873,7 +668,6 @@ namespace TrickHUD
         }
 
         texture->UnlockRect(0);
-
         stbi_image_free(pixels);
 
         RingTexture = texture;
@@ -888,7 +682,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Load texture once for the current D3D device
+    // Load texture for the current D3D device
     // --------------------------------------------------------
 
     bool EnsureRingTexture(IDirect3DDevice9* device)
@@ -910,8 +704,6 @@ namespace TrickHUD
             TextureDevice->Release();
             TextureDevice = nullptr;
         }
-
-        TextureLoadAttempted = true;
 
         wchar_t path[MAX_PATH]{};
 
@@ -940,71 +732,20 @@ namespace TrickHUD
 
     void ConfigureTextureRendering(IDirect3DDevice9* device)
     {
-        device->SetTextureStageState(
-            0,
-            D3DTSS_COLOROP,
-            D3DTOP_MODULATE
-        );
+        device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
 
-        device->SetTextureStageState(
-            0,
-            D3DTSS_COLORARG1,
-            D3DTA_TEXTURE
-        );
+        device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
 
-        device->SetTextureStageState(
-            0,
-            D3DTSS_COLORARG2,
-            D3DTA_DIFFUSE
-        );
+        device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
 
-        device->SetTextureStageState(
-            0,
-            D3DTSS_ALPHAOP,
-            D3DTOP_MODULATE
-        );
-
-        device->SetTextureStageState(
-            0,
-            D3DTSS_ALPHAARG1,
-            D3DTA_TEXTURE
-        );
-
-        device->SetTextureStageState(
-            0,
-            D3DTSS_ALPHAARG2,
-            D3DTA_DIFFUSE
-        );
-
-        device->SetSamplerState(
-            0,
-            D3DSAMP_MINFILTER,
-            D3DTEXF_LINEAR
-        );
-
-        device->SetSamplerState(
-            0,
-            D3DSAMP_MAGFILTER,
-            D3DTEXF_LINEAR
-        );
-
-        device->SetSamplerState(
-            0,
-            D3DSAMP_MIPFILTER,
-            D3DTEXF_NONE
-        );
-
-        device->SetSamplerState(
-            0,
-            D3DSAMP_ADDRESSU,
-            D3DTADDRESS_CLAMP
-        );
-
-        device->SetSamplerState(
-            0,
-            D3DSAMP_ADDRESSV,
-            D3DTADDRESS_CLAMP
-        );
+        device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     }
 
     // --------------------------------------------------------
@@ -1042,8 +783,6 @@ namespace TrickHUD
 
     // --------------------------------------------------------
     // Draw progress using a textured triangle fan
-    //
-    // Progress starts at the top and moves clockwise.
     // --------------------------------------------------------
 
     void DrawProgressWedge(
@@ -1064,14 +803,7 @@ namespace TrickHUD
 
         if (progress >= 1.0f)
         {
-            DrawRingQuad(
-                device,
-                x,
-                y,
-                size,
-                color
-            );
-
+            DrawRingQuad(device, x, y, size, color);
             return;
         }
 
@@ -1239,13 +971,12 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Draw live score timer ring
+    // Draw test ring
     // --------------------------------------------------------
 
-    void DrawLiveRing(
+    void DrawTestRing(
         IDirect3DDevice9* device,
-        const D3DVIEWPORT9& viewport,
-        float progress)
+        const D3DVIEWPORT9& viewport)
     {
         if (!device || !EnsureRingTexture(device))
             return;
@@ -1264,7 +995,6 @@ namespace TrickHUD
 
         ConfigureTextureRendering(device);
 
-        // Semi-transparent empty ring.
         DrawRingQuad(
             device,
             x,
@@ -1273,17 +1003,15 @@ namespace TrickHUD
             COLOR_RING_EMPTY
         );
 
-        // Green progress.
         DrawProgressWedge(
             device,
             x,
             y,
             size,
-            progress,
+            TEST_PROGRESS,
             COLOR_RING_FILL
         );
 
-        // Small ripple at the end of the progress.
         device->SetTexture(0, nullptr);
 
         device->SetTextureStageState(
@@ -1315,138 +1043,329 @@ namespace TrickHUD
             x,
             y,
             size,
-            progress
+            TEST_PROGRESS
         );
     }
 
     // --------------------------------------------------------
-    // Draw live SanAnSkateas HUD
+    // Native GTA SA font helpers
     // --------------------------------------------------------
 
-    void DrawLiveHUD(IDirect3DDevice9* device)
+    void ConfigureNativeFont(
+        float scaleX,
+        float scaleY,
+        CRGBA color)
+    {
+        CFontSetFontStyle(FONT_GOTHIC);
+        CFontSetScale(scaleX, scaleY);
+        CFontSetColor(color);
+
+        CFontSetAlphaFade(255.0f);
+
+        CFontSetDropColor({ 0, 0, 0, 230 });
+        CFontSetDropShadow(1);
+        CFontSetEdge(1);
+
+        CFontSetProportional(true);
+        CFontSetBackground(false, false);
+        CFontSetJustify(false);
+
+        CFontSetOrientation(FONT_ALIGN_LEFT);
+    }
+
+    float GetNativeTextWidth(
+        const char* text,
+        float scaleX,
+        float scaleY)
+    {
+        if (!text || !*text)
+            return 0.0f;
+
+        CFontSetScale(scaleX, scaleY);
+
+        return CFontGetStringWidth(
+            text,
+            true,
+            false
+        );
+    }
+
+    // --------------------------------------------------------
+    // Queue text using GTA's native screen coordinates.
+    //
+    // Coordinates are kept in the same space as the D3D
+    // viewport. No fixed 640x448 conversion is applied.
+    // --------------------------------------------------------
+
+    void QueueNativeText(
+        const char* text,
+        float pixelX,
+        float pixelY,
+        float viewportWidth,
+        float viewportHeight,
+        float scaleX,
+        float scaleY,
+        CRGBA color,
+        bool center)
+    {
+        if (!text || !*text)
+            return;
+
+        if (viewportWidth <= 0.0f || viewportHeight <= 0.0f)
+            return;
+
+        ConfigureNativeFont(
+            scaleX,
+            scaleY,
+            color
+        );
+
+        float finalX = pixelX;
+        const float finalY = pixelY;
+
+        if (center)
+        {
+            const float textWidth =
+                CFontGetStringWidth(
+                    text,
+                    true,
+                    false
+                );
+
+            // Keep GTA's returned text width in its native
+            // coordinate system, matching the working version.
+            finalX -= textWidth * 0.5f;
+        }
+
+        CFontPrintString(
+            finalX,
+            finalY,
+            text
+        );
+    }
+
+    // --------------------------------------------------------
+    // Queue HUD text before the original GTA font renderer
+    // --------------------------------------------------------
+
+    void QueueTestHUDText()
+    {
+        if (!SkateSessionVisible)
+            return;
+
+        if (!HasLastViewport)
+            return;
+
+        const float viewportWidth =
+            static_cast<float>(LastViewport.Width);
+
+        const float viewportHeight =
+            static_cast<float>(LastViewport.Height);
+
+        if (viewportWidth <= 0.0f || viewportHeight <= 0.0f)
+            return;
+
+        const float ringX =
+            static_cast<float>(LastViewport.X + LastViewport.Width)
+            - RING_MARGIN_RIGHT - RING_SIZE;
+
+        const float ringY =
+            static_cast<float>(LastViewport.Y + LastViewport.Height)
+            - RING_MARGIN_BOTTOM - RING_SIZE;
+
+        const float ringCenterX =
+            ringX + RING_SIZE * 0.5f;
+
+        const float ringCenterY =
+            ringY + RING_SIZE * 0.5f;
+
+        // Multiplier inside the transparent center of radardisc.
+        QueueNativeText(
+            "X1.5",
+            ringCenterX,
+            ringCenterY - 8.0f,
+            viewportWidth,
+            viewportHeight,
+            0.56f,
+            1.10f,
+            { 53, 173, 77, 255 },
+            true
+        );
+
+        // Current combo points below the ring.
+        QueueNativeText(
+            "1,250",
+            ringCenterX,
+            ringY + RING_SIZE + 7.0f,
+            viewportWidth,
+            viewportHeight,
+            0.56f,
+            1.10f,
+            { 255, 255, 255, 255 },
+            true
+        );
+
+        // Total player score above the ring.
+        QueueNativeText(
+            "12,450",
+            ringCenterX,
+            ringY - 43.0f,
+            viewportWidth,
+            viewportHeight,
+            0.50f,
+            0.98f,
+            { 255, 255, 255, 255 },
+            true
+        );
+
+        // Score label below the total score.
+        QueueNativeText(
+            "SCORE",
+            ringCenterX,
+            ringY - 22.0f,
+            viewportWidth,
+            viewportHeight,
+            0.36f,
+            0.75f,
+            { 255, 255, 255, 255 },
+            true
+        );
+
+        // Test trick list on the left side of the ring.
+        constexpr const char* TRICK_NAMES[] =
+        {
+            "KICKFLIP",
+            "POP SHOVE-IT",
+            "MANUAL"
+        };
+
+        constexpr int TRICK_COUNT =
+            static_cast<int>(
+                sizeof(TRICK_NAMES) / sizeof(TRICK_NAMES[0])
+            );
+
+        constexpr float TRICK_LINE_GAP = 19.0f;
+        constexpr float TRICK_LIST_GAP = 12.0f;
+
+        constexpr float TRICK_SCALE_X = 0.36f;
+        constexpr float TRICK_SCALE_Y = 0.75f;
+
+        const float trickListHeight =
+            (TRICK_COUNT - 1) * TRICK_LINE_GAP;
+
+        const float trickStartY =
+            ringCenterY - trickListHeight * 0.5f;
+
+        const float trickRight =
+            ringX - TRICK_LIST_GAP;
+
+        for (int i = 0; i < TRICK_COUNT; ++i)
+        {
+            const float textWidth =
+                GetNativeTextWidth(
+                    TRICK_NAMES[i],
+                    TRICK_SCALE_X,
+                    TRICK_SCALE_Y
+                );
+
+            // Use the width returned by GTA directly.
+            // Do not convert it to another coordinate system.
+            const float textPixelX =
+                trickRight - textWidth;
+
+            QueueNativeText(
+                TRICK_NAMES[i],
+                textPixelX,
+                trickStartY + i * TRICK_LINE_GAP,
+                viewportWidth,
+                viewportHeight,
+                TRICK_SCALE_X,
+                TRICK_SCALE_Y,
+                { 255, 255, 255, 255 },
+                false
+            );
+        }
+    }
+
+    // --------------------------------------------------------
+    // Hook for GTA SA CFont::DrawFonts
+    // --------------------------------------------------------
+
+    void __cdecl HookDrawFonts()
+    {
+        QueueTestHUDText();
+
+        if (OriginalDrawFonts)
+            OriginalDrawFonts();
+    }
+
+    // --------------------------------------------------------
+    // Draw ring HUD
+    // --------------------------------------------------------
+
+    void DrawTestHUD(IDirect3DDevice9* device)
     {
         if (!device)
             return;
 
-        LiveHudData live{};
-        if (!GetLiveHudData(live))
+        if (!SkateSessionVisible)
             return;
-
-        UpdateTrickFeed(live);
 
         D3DVIEWPORT9 viewport{};
-        if (FAILED(device->GetViewport(&viewport)) || viewport.Width == 0 || viewport.Height == 0)
+
+        if (FAILED(device->GetViewport(&viewport)))
             return;
 
+        LastViewport = viewport;
+        HasLastViewport = true;
+
         IDirect3DStateBlock9* stateBlock = nullptr;
-        if (FAILED(device->CreateStateBlock(D3DSBT_ALL, &stateBlock)) || !stateBlock)
+
+        if (FAILED(device->CreateStateBlock(
+            D3DSBT_ALL,
+            &stateBlock)) || !stateBlock)
+        {
             return;
+        }
 
         stateBlock->Capture();
 
         device->SetTexture(0, nullptr);
         device->SetPixelShader(nullptr);
         device->SetVertexShader(nullptr);
-        device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+
+        device->SetFVF(
+            D3DFVF_XYZRHW |
+            D3DFVF_DIFFUSE |
+            D3DFVF_TEX1
+        );
+
         device->SetRenderState(D3DRS_LIGHTING, FALSE);
         device->SetRenderState(D3DRS_ZENABLE, FALSE);
         device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-        device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-        device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 
-        const SkScore& score = live.score;
-        const float ringProgress = std::clamp(score.line_time, 0.0f, 1.0f);
-        DrawLiveRing(device, viewport, ringProgress);
+        device->SetRenderState(
+            D3DRS_SRCBLEND,
+            D3DBLEND_SRCALPHA
+        );
 
-        const float ringX = static_cast<float>(viewport.X + viewport.Width)
-            - RING_MARGIN_RIGHT - RING_SIZE;
-        const float ringY = static_cast<float>(viewport.Y + viewport.Height)
-            - RING_MARGIN_BOTTOM - RING_SIZE;
-        const float ringCenterX = ringX + RING_SIZE * 0.5f;
-        const float ringCenterY = ringY + RING_SIZE * 0.5f;
+        device->SetRenderState(
+            D3DRS_DESTBLEND,
+            D3DBLEND_INVSRCALPHA
+        );
 
-        const float pixelToFontX = GTA_FONT_SCREEN_WIDTH / static_cast<float>(viewport.Width);
-        const float pixelToFontY = GTA_FONT_SCREEN_HEIGHT / static_cast<float>(viewport.Height);
-        const float ringLeftFont = ringX * pixelToFontX;
-        const float ringTopFont = ringY * pixelToFontY;
-        const float ringCenterXFont = ringCenterX * pixelToFontX;
-        const float ringCenterYFont = ringCenterY * pixelToFontY;
+        device->SetRenderState(
+            D3DRS_SCISSORTESTENABLE,
+            FALSE
+        );
 
-        const GameRGBA white = { 255, 255, 255, 255 };
-        const GameRGBA green = { 53, 173, 77, 255 };
+        // Native GTA font is rendered separately by HookDrawFonts.
+        // This function draws only the ring and its ripple.
+        DrawTestRing(device, viewport);
 
-        constexpr float SCORE_VALUE_SCALE_X = 0.42f;
-        constexpr float SCORE_VALUE_SCALE_Y = 0.84f;
-        constexpr float SCORE_LABEL_SCALE_X = 0.36f;
-        constexpr float SCORE_LABEL_SCALE_Y = 0.72f;
-        constexpr float MULTIPLIER_SCALE_X = 0.40f;
-        constexpr float MULTIPLIER_SCALE_Y = 0.80f;
-        constexpr float COMBO_POINTS_SCALE_X = 0.43f;
-        constexpr float COMBO_POINTS_SCALE_Y = 0.86f;
-        constexpr float TRICK_SCALE_X = 0.31f;
-        constexpr float TRICK_SCALE_Y = 0.62f;
-        constexpr float TOP_LINE_GAP = 2.0f;
-        constexpr float TOP_STACK_GAP = 3.0f;
-        constexpr float TRICK_LIST_GAP = 8.0f;
-        constexpr float TRICK_LINE_GAP = 2.0f;
-
-        const std::string totalScoreText = FormatPoints(score.total);
-        const float totalScoreWidth = MeasureGameText(
-            totalScoreText.c_str(), SCORE_VALUE_SCALE_X, SCORE_VALUE_SCALE_Y);
-        const float totalScoreY = ringTopFont - (SCORE_VALUE_SCALE_Y * 12.0f)
-            - TOP_LINE_GAP - (SCORE_LABEL_SCALE_Y * 12.0f) - TOP_STACK_GAP;
-        QueueGameText(totalScoreText.c_str(), ringCenterXFont - totalScoreWidth * 0.5f,
-            totalScoreY, SCORE_VALUE_SCALE_X, SCORE_VALUE_SCALE_Y, white);
-
-        constexpr char SCORE_LABEL_TEXT[] = "SCORE";
-        const float scoreLabelWidth = MeasureGameText(
-            SCORE_LABEL_TEXT, SCORE_LABEL_SCALE_X, SCORE_LABEL_SCALE_Y);
-        const float scoreLabelY = ringTopFont - (SCORE_LABEL_SCALE_Y * 12.0f) - TOP_STACK_GAP;
-        QueueGameText(SCORE_LABEL_TEXT, ringCenterXFont - scoreLabelWidth * 0.5f,
-            scoreLabelY, SCORE_LABEL_SCALE_X, SCORE_LABEL_SCALE_Y, white);
-
-        char multiplierText[24]{};
-        sprintf_s(multiplierText, "x%.1f", std::max(1.0f, score.multiplier));
-        const float multiplierWidth = MeasureGameText(
-            multiplierText, MULTIPLIER_SCALE_X, MULTIPLIER_SCALE_Y);
-        QueueGameText(multiplierText, ringCenterXFont - multiplierWidth * 0.5f,
-            ringCenterYFont - (MULTIPLIER_SCALE_Y * 6.0f),
-            MULTIPLIER_SCALE_X, MULTIPLIER_SCALE_Y, green);
-
-        // Landed line points plus the currently running sequence.
-        const float comboValue = std::max(0.0f, score.line +
-            (score.sequence_active ? score.sequence : 0.0f));
-        const std::string comboPointsText = FormatPoints(comboValue);
-        const float comboPointsWidth = MeasureGameText(
-            comboPointsText.c_str(), COMBO_POINTS_SCALE_X, COMBO_POINTS_SCALE_Y);
-        QueueGameText(comboPointsText.c_str(), ringCenterXFont - comboPointsWidth * 0.5f,
-            (ringY + RING_SIZE + 5.0f) * pixelToFontY,
-            COMBO_POINTS_SCALE_X, COMBO_POINTS_SCALE_Y, white);
-
-        const size_t visibleTricks = std::min<size_t>(3, TrickFeed.size());
-        if (visibleTricks > 0)
-        {
-            const float lineHeight = (TRICK_SCALE_Y * 12.0f) + TRICK_LINE_GAP;
-            const float listHeight = visibleTricks * lineHeight - TRICK_LINE_GAP;
-            const float trickRightFont = ringLeftFont - TRICK_LIST_GAP;
-            const float trickStartY = ringCenterYFont - listHeight * 0.5f;
-            const size_t first = TrickFeed.size() - visibleTricks;
-
-            for (size_t i = 0; i < visibleTricks; ++i)
-            {
-                const std::string& trick = TrickFeed[first + i];
-                const float trickWidth = MeasureGameText(
-                    trick.c_str(), TRICK_SCALE_X, TRICK_SCALE_Y);
-                QueueGameText(trick.c_str(), trickRightFont - trickWidth,
-                    trickStartY + static_cast<float>(i) * lineHeight,
-                    TRICK_SCALE_X, TRICK_SCALE_Y, white);
-            }
-        }
-
-        DrawQueuedGameText();
         stateBlock->Apply();
         stateBlock->Release();
     }
@@ -1457,7 +1376,10 @@ namespace TrickHUD
 
     HRESULT WINAPI HookEndScene(IDirect3DDevice9* device)
     {
-        DrawLiveHUD(device);
+        // Update the mirrored session state once per EndScene.
+        UpdateSkateSession();
+
+        DrawTestHUD(device);
 
         if (OriginalEndScene)
             return OriginalEndScene(device);
@@ -1578,30 +1500,74 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
+    // Install GTA SA native font hook
+    // --------------------------------------------------------
+
+    bool InstallDrawFontsHook()
+    {
+        void* drawFontsAddress =
+            reinterpret_cast<void*>(ADDRESS_CFONT_DRAW_FONTS);
+
+        MH_STATUS status = MH_CreateHook(
+            drawFontsAddress,
+            &HookDrawFonts,
+            reinterpret_cast<void**>(&OriginalDrawFonts)
+        );
+
+        if (status != MH_OK)
+        {
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] CFont hook creation failed.\n"
+            );
+
+            return false;
+        }
+
+        status = MH_EnableHook(drawFontsAddress);
+
+        if (status != MH_OK)
+        {
+            MH_RemoveHook(drawFontsAddress);
+
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] CFont hook activation failed.\n"
+            );
+
+            return false;
+        }
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook installed.\n"
+        );
+
+        return true;
+    }
+
+    // --------------------------------------------------------
     // Plugin initialization
     // --------------------------------------------------------
 
     DWORD WINAPI InitializeThread(LPVOID)
     {
-        const MH_STATUS initStatus = MH_Initialize();
-        if (initStatus != MH_OK && initStatus != MH_ERROR_ALREADY_INITIALIZED)
+        // Load XInput before the rendering hooks are installed.
+        InitializeXInput();
+
+        if (MH_Initialize() != MH_OK)
         {
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] MinHook initialization failed.\n"
             );
+
             return 1;
         }
 
-        LoadTrickNames();
-
-        // Install only the score observer. It does not call the Skate API
-        // itself: it forwards the original call first, then copies the result.
-        // This keeps API access on the same game thread used by SanAnSkateas.
-        if (!InstallSkateApiHooks())
+        if (!InstallDrawFontsHook())
         {
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Could not attach to skate_ffi.dll sk_score.\n"
+                L"[SanAnSkateasTrickHUD] CFont hook installation failed.\n"
             );
+
+            MH_Uninitialize();
             return 1;
         }
 
@@ -1611,12 +1577,20 @@ namespace TrickHUD
                 L"[SanAnSkateasTrickHUD] EndScene hook installation failed.\n"
             );
 
+            MH_DisableHook(
+                reinterpret_cast<void*>(ADDRESS_CFONT_DRAW_FONTS)
+            );
+
+            MH_RemoveHook(
+                reinterpret_cast<void*>(ADDRESS_CFONT_DRAW_FONTS)
+            );
+
             MH_Uninitialize();
             return 1;
         }
 
         OutputDebugStringW(
-            L"[SanAnSkateasTrickHUD] Initialization successful; live score hook and EndScene hook are active.\n"
+            L"[SanAnSkateasTrickHUD] Initialization successful.\n"
         );
 
         return 0;

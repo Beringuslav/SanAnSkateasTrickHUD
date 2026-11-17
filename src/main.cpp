@@ -1,4 +1,3 @@
-
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
@@ -41,25 +40,21 @@ namespace TrickHUD
     EndSceneFunction OriginalEndScene = nullptr;
     DrawFontsFunction OriginalDrawFonts = nullptr;
 
-    // --------------------------------------------------------
-    // GTA SA 1.0 US CFont functions
-    //
-    // Addresses verified against Plugin-SDK:
-    // SetScale                  0x719380
-    // SetColor                  0x719430
-    // SetFontStyle              0x719490
-    // SetAlphaFade              0x719500
-    // SetDropColor              0x719510
-    // SetDropShadowPosition     0x719570
-    // SetEdge                   0x719590
-    // SetProportional           0x7195B0
-    // SetBackground             0x7195C0
-    // SetJustify                0x719600
-    // SetOrientation            0x719610
-    // GetStringWidth            0x71A0E0
-    // DrawFonts                 0x71A210
-    // PrintString               0x71A700
-    // --------------------------------------------------------
+    // GTA SA 1.0 US CFont addresses.
+    constexpr DWORD ADDRESS_CFONT_SET_SCALE = 0x719380;
+    constexpr DWORD ADDRESS_CFONT_SET_COLOR = 0x719430;
+    constexpr DWORD ADDRESS_CFONT_SET_STYLE = 0x719490;
+    constexpr DWORD ADDRESS_CFONT_SET_ALPHA = 0x719500;
+    constexpr DWORD ADDRESS_CFONT_SET_DROP_COLOR = 0x719510;
+    constexpr DWORD ADDRESS_CFONT_SET_SHADOW = 0x719570;
+    constexpr DWORD ADDRESS_CFONT_SET_EDGE = 0x719590;
+    constexpr DWORD ADDRESS_CFONT_SET_PROPORTIONAL = 0x7195B0;
+    constexpr DWORD ADDRESS_CFONT_SET_BACKGROUND = 0x7195C0;
+    constexpr DWORD ADDRESS_CFONT_SET_JUSTIFY = 0x719600;
+    constexpr DWORD ADDRESS_CFONT_SET_ORIENTATION = 0x719610;
+    constexpr DWORD ADDRESS_CFONT_GET_STRING_WIDTH = 0x71A0E0;
+    constexpr DWORD ADDRESS_CFONT_DRAW_FONTS = 0x71A210;
+    constexpr DWORD ADDRESS_CFONT_PRINT_STRING = 0x71A700;
 
     struct CRGBA
     {
@@ -82,21 +77,6 @@ namespace TrickHUD
     using SetOrientationFunction = void(__cdecl*)(unsigned char);
     using GetStringWidthFunction = float(__cdecl*)(const char*, bool, bool);
     using PrintStringFunction = void(__cdecl*)(float, float, const char*);
-
-    constexpr DWORD ADDRESS_CFONT_SET_SCALE = 0x719380;
-    constexpr DWORD ADDRESS_CFONT_SET_COLOR = 0x719430;
-    constexpr DWORD ADDRESS_CFONT_SET_STYLE = 0x719490;
-    constexpr DWORD ADDRESS_CFONT_SET_ALPHA = 0x719500;
-    constexpr DWORD ADDRESS_CFONT_SET_DROP_COLOR = 0x719510;
-    constexpr DWORD ADDRESS_CFONT_SET_SHADOW = 0x719570;
-    constexpr DWORD ADDRESS_CFONT_SET_EDGE = 0x719590;
-    constexpr DWORD ADDRESS_CFONT_SET_PROPORTIONAL = 0x7195B0;
-    constexpr DWORD ADDRESS_CFONT_SET_BACKGROUND = 0x7195C0;
-    constexpr DWORD ADDRESS_CFONT_SET_JUSTIFY = 0x719600;
-    constexpr DWORD ADDRESS_CFONT_SET_ORIENTATION = 0x719610;
-    constexpr DWORD ADDRESS_CFONT_GET_STRING_WIDTH = 0x71A0E0;
-    constexpr DWORD ADDRESS_CFONT_DRAW_FONTS = 0x71A210;
-    constexpr DWORD ADDRESS_CFONT_PRINT_STRING = 0x71A700;
 
     constexpr unsigned char FONT_ALIGN_CENTER = 0;
     constexpr unsigned char FONT_ALIGN_LEFT = 1;
@@ -284,8 +264,8 @@ namespace TrickHUD
 
             const unsigned int luminance =
                 (pixel[0] * 299u +
-                 pixel[1] * 587u +
-                 pixel[2] * 114u) / 1000u;
+                    pixel[1] * 587u +
+                    pixel[2] * 114u) / 1000u;
 
             cornerLuminance += luminance;
             ++validCorners;
@@ -351,8 +331,8 @@ namespace TrickHUD
 
                 const unsigned int luminance =
                     (source[0] * 299u +
-                     source[1] * 587u +
-                     source[2] * 114u) / 1000u;
+                        source[1] * 587u +
+                        source[2] * 114u) / 1000u;
 
                 const unsigned int mask =
                     invertMask
@@ -794,6 +774,10 @@ namespace TrickHUD
         );
     }
 
+    // --------------------------------------------------------
+    // Queue text using GTA's native screen coordinates
+    // --------------------------------------------------------
+
     void QueueNativeText(
         const char* text,
         float pixelX,
@@ -817,13 +801,14 @@ namespace TrickHUD
             color
         );
 
-        const float virtualX =
-            pixelX * 640.0f / viewportWidth;
+        // IMPORTANT:
+        // CFont::PrintString uses GTA screen coordinates.
+        // Do not convert these values to a 640x448 coordinate
+        // system. The ring is positioned in viewport pixels,
+        // so the text must use the same screen coordinates.
 
-        const float virtualY =
-            pixelY * 448.0f / viewportHeight;
-
-        float finalX = virtualX;
+        float finalX = pixelX;
+        const float finalY = pixelY;
 
         if (center)
         {
@@ -834,12 +819,14 @@ namespace TrickHUD
                     false
                 );
 
+            // GetStringWidth already returns the width in
+            // the coordinate system used by CFont.
             finalX -= textWidth * 0.5f;
         }
 
         CFontPrintString(
             finalX,
-            virtualY,
+            finalY,
             text
         );
     }
@@ -962,12 +949,8 @@ namespace TrickHUD
                     0.65f
                 );
 
-            const float rightVirtual =
-                trickRight * 640.0f / viewportWidth;
-
-            const float textPixelX =
-                (rightVirtual - textWidth) *
-                viewportWidth / 640.0f;
+            // Both values are already in GTA screen coordinates.
+            const float textPixelX = trickRight - textWidth;
 
             QueueNativeText(
                 TRICK_NAMES[i],
@@ -985,10 +968,6 @@ namespace TrickHUD
 
     // --------------------------------------------------------
     // Hook for GTA SA CFont::DrawFonts
-    //
-    // We enqueue our text before the original game renderer.
-    // The original function performs the actual font rendering.
-    // We do NOT call DrawFonts recursively.
     // --------------------------------------------------------
 
     void __cdecl HookDrawFonts()
@@ -1059,7 +1038,7 @@ namespace TrickHUD
             FALSE
         );
 
-        // The native GTA font is rendered separately by HookDrawFonts.
+        // Native GTA font is rendered separately by HookDrawFonts.
         // This function draws only the ring and its ripple.
         DrawTestRing(device, viewport);
 

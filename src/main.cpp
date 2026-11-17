@@ -1,4 +1,7 @@
 
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
 #include <Windows.h>
 #include <Xinput.h>
 #include <d3d9.h>
@@ -13,8 +16,6 @@
 #include <cstring>
 #include <cwchar>
 #include <cstdlib>
-
-#include <stb_image.h>
 
 #pragma comment(lib, "d3d9.lib")
 
@@ -66,8 +67,6 @@ namespace TrickHUD
     using SetJustifyFunction = void(__cdecl*)(bool);
     using SetOrientationFunction = void(__cdecl*)(unsigned char);
     using GetStringWidthFunction = float(__cdecl*)(const char*, bool, bool);
-
-    // FIX: brakujący typ funkcji CFont::PrintString.
     using PrintStringFunction = void(__cdecl*)(float, float, const char*);
 
     constexpr unsigned char FONT_ALIGN_CENTER = 0;

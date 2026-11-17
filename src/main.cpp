@@ -24,7 +24,9 @@
 // ============================================================
 // SanAnSkateasTrickHUD
 // Independent ASI plugin for GTA San Andreas 1.0 US (32-bit).
-// Original implementation. No SanAnSkateas source code used.
+//
+// Original SanAnSkateas.asi is not modified.
+// No hooks on sk_score or sk_feedback.
 // ============================================================
 
 static_assert(sizeof(void*) == 4,
@@ -38,9 +40,11 @@ namespace TrickHUD
 
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
     using DrawFontsFunction = void(__cdecl*)();
+    using PrintStringFunction = void(__cdecl*)(float, float, const char*);
 
     EndSceneFunction OriginalEndScene = nullptr;
     DrawFontsFunction OriginalDrawFonts = nullptr;
+    PrintStringFunction OriginalPrintString = nullptr;
 
     // GTA SA 1.0 US CFont addresses.
     constexpr DWORD ADDRESS_CFONT_SET_SCALE = 0x719380;
@@ -78,7 +82,6 @@ namespace TrickHUD
     using SetJustifyFunction = void(__cdecl*)(bool);
     using SetOrientationFunction = void(__cdecl*)(unsigned char);
     using GetStringWidthFunction = float(__cdecl*)(const char*, bool, bool);
-    using PrintStringFunction = void(__cdecl*)(float, float, const char*);
 
     constexpr unsigned char FONT_ALIGN_CENTER = 0;
     constexpr unsigned char FONT_ALIGN_LEFT = 1;
@@ -126,9 +129,227 @@ namespace TrickHUD
         reinterpret_cast<PrintStringFunction>(ADDRESS_CFONT_PRINT_STRING);
 
     // --------------------------------------------------------
+    // Captured SanAnSkateas HUD text
+    // --------------------------------------------------------
+
+    constexpr size_t CAPTURED_TEXT_SIZE = 128;
+    constexpr size_t TRICK_HISTORY_COUNT = 3;
+
+    char CapturedTotalScore[CAPTURED_TEXT_SIZE]{};
+    char CapturedComboPoints[CAPTURED_TEXT_SIZE]{};
+    char CapturedMultiplier[32]{};
+
+    std::array<std::array<char, CAPTURED_TEXT_SIZE>,
+        TRICK_HISTORY_COUNT> CapturedTricks{};
+
+    // Prevent the plugin's own CFont::PrintString calls from
+    // being interpreted as text originating from SanAnSkateas.
+    thread_local bool WritingOwnText = false;
+
+    bool IsNear(float value, float target, float tolerance)
+    {
+        return std::fabs(value - target) <= tolerance;
+    }
+
+    void CopyCapturedText(
+        char* destination,
+        size_t destinationSize,
+        const char* source)
+    {
+        if (!destination || destinationSize == 0)
+            return;
+
+        destination[0] = '\0';
+
+        if (!source || !*source)
+            return;
+
+        strncpy_s(
+            destination,
+            destinationSize,
+            source,
+            _TRUNCATE
+        );
+    }
+
+    void ResetCapturedHudText()
+    {
+        CapturedTotalScore[0] = '\0';
+        CapturedComboPoints[0] = '\0';
+        CapturedMultiplier[0] = '\0';
+
+        for (auto& trick : CapturedTricks)
+            trick[0] = '\0';
+    }
+
+    void AddCapturedTrick(const char* text)
+    {
+        if (!text || !*text)
+            return;
+
+        // Avoid adding the same trick repeatedly when the
+        // original HUD submits the same text more than once.
+        if (strcmp(CapturedTricks[0].data(), text) == 0)
+            return;
+
+        for (const auto& trick : CapturedTricks)
+        {
+            if (trick[0] != '\0' && strcmp(trick.data(), text) == 0)
+                return;
+        }
+
+        for (size_t i = TRICK_HISTORY_COUNT - 1; i > 0; --i)
+        {
+            CopyCapturedText(
+                CapturedTricks[i].data(),
+                CapturedTricks[i].size(),
+                CapturedTricks[i - 1].data()
+            );
+        }
+
+        CopyCapturedText(
+            CapturedTricks[0].data(),
+            CapturedTricks[0].size(),
+            text
+        );
+    }
+
+    void CaptureComboText(const char* text)
+    {
+        if (!text || !*text)
+            return;
+
+        char buffer[CAPTURED_TEXT_SIZE]{};
+
+        CopyCapturedText(
+            buffer,
+            sizeof(buffer),
+            text
+        );
+
+        char* multiplierPosition = nullptr;
+
+        for (char* current = buffer; *current; ++current)
+        {
+            if ((*current == 'x' || *current == 'X') &&
+                current[1] != '\0')
+            {
+                multiplierPosition = current;
+                break;
+            }
+        }
+
+        CapturedMultiplier[0] = '\0';
+
+        if (multiplierPosition)
+        {
+            while (multiplierPosition > buffer &&
+                (multiplierPosition[-1] == ' ' ||
+                    multiplierPosition[-1] == '\t'))
+            {
+                --multiplierPosition;
+            }
+
+            char* multiplierText = multiplierPosition;
+
+            while (*multiplierText == ' ' ||
+                *multiplierText == '\t')
+            {
+                ++multiplierText;
+            }
+
+            char normalizedMultiplier[32]{};
+
+            if (*multiplierText == 'x' || *multiplierText == 'X')
+            {
+                sprintf_s(
+                    normalizedMultiplier,
+                    sizeof(normalizedMultiplier),
+                    "X%s",
+                    multiplierText + 1
+                );
+
+                CopyCapturedText(
+                    CapturedMultiplier,
+                    sizeof(CapturedMultiplier),
+                    normalizedMultiplier
+                );
+            }
+
+            *multiplierPosition = '\0';
+        }
+
+        // Remove trailing whitespace from the points string.
+        size_t length = strlen(buffer);
+
+        while (length > 0 &&
+            (buffer[length - 1] == ' ' ||
+                buffer[length - 1] == '\t'))
+        {
+            buffer[--length] = '\0';
+        }
+
+        CopyCapturedText(
+            CapturedComboPoints,
+            sizeof(CapturedComboPoints),
+            buffer
+        );
+    }
+
+    void CaptureSanAnSkateasText(
+        float x,
+        float y,
+        const char* text)
+    {
+        if (!text || !*text)
+            return;
+
+        // SanAnSkateas total score:
+        // right-aligned near x=610, below the SCORE label.
+        //
+        // DrawHud uses two possible vertical positions:
+        // approximately 107.4 and 129.4 in 640x448 space.
+        if (x >= 570.0f && x <= 640.0f &&
+            (IsNear(y, 107.4f, 5.0f) ||
+                IsNear(y, 129.4f, 5.0f)))
+        {
+            if (_stricmp(text, "SCORE") != 0)
+            {
+                CopyCapturedText(
+                    CapturedTotalScore,
+                    sizeof(CapturedTotalScore),
+                    text
+                );
+            }
+
+            return;
+        }
+
+        // Trick feed:
+        // centered horizontally, near H - 92.
+        if (IsNear(x, 320.0f, 5.0f) &&
+            IsNear(y, 356.0f, 8.0f))
+        {
+            AddCapturedTrick(text);
+            return;
+        }
+
+        // Combo points and multiplier:
+        // centered horizontally, near H - 72.
+        if (IsNear(x, 320.0f, 5.0f) &&
+            IsNear(y, 376.0f, 8.0f))
+        {
+            CaptureComboText(text);
+            return;
+        }
+    }
+
+    // --------------------------------------------------------
     // HUD configuration
     // --------------------------------------------------------
 
+    // The ring progress is intentionally still a test value.
+    // PrintString does not expose the original line_time bar.
     constexpr float TEST_PROGRESS = 0.68f;
 
     constexpr float RING_SIZE = 128.0f;
@@ -146,13 +367,6 @@ namespace TrickHUD
     // --------------------------------------------------------
     // Skate session input detection
     // --------------------------------------------------------
-    //
-    // This plugin mirrors the original toggle inputs:
-    // J or L3 + R3.
-    //
-    // It does not directly access the original mod's
-    // internal g_skate.active variable.
-    // --------------------------------------------------------
 
     using XInputGetStateFunction =
         DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
@@ -161,11 +375,7 @@ namespace TrickHUD
     XInputGetStateFunction XInputGetStateProc = nullptr;
 
     bool SkateSessionVisible = false;
-
     bool PreviousJState = false;
-
-    // Tracks whether input was being sampled while GTA
-    // was the foreground process.
     bool InputWasForeground = false;
 
     constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
@@ -241,14 +451,6 @@ namespace TrickHUD
             L"[SanAnSkateasTrickHUD] XInput unavailable.\n"
         );
     }
-
-    // --------------------------------------------------------
-    // Synchronize input states without generating a toggle.
-    //
-    // Called when GTA regains foreground focus. This prevents
-    // a button that was already held during the focus change
-    // from being interpreted as a fresh press.
-    // --------------------------------------------------------
 
     void SynchronizeInputStates()
     {
@@ -398,6 +600,8 @@ namespace TrickHUD
 
         if (SkateSessionVisible)
         {
+            ResetCapturedHudText();
+
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] Skate session ON.\n"
             );
@@ -414,9 +618,6 @@ namespace TrickHUD
     {
         const bool foreground = IsGameForeground();
 
-        // GTA has lost foreground focus.
-        // Clear all input history so stale button states
-        // cannot create a delayed or accidental toggle.
         if (!foreground)
         {
             if (InputWasForeground)
@@ -432,9 +633,6 @@ namespace TrickHUD
             return;
         }
 
-        // First frame after GTA regains focus:
-        // synchronize the current physical button states.
-        // Do not interpret already-held buttons as new presses.
         if (!InputWasForeground)
         {
             SynchronizeInputStates();
@@ -971,7 +1169,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Draw test ring
+    // Draw ring
     // --------------------------------------------------------
 
     void DrawTestRing(
@@ -1093,8 +1291,8 @@ namespace TrickHUD
     // --------------------------------------------------------
     // Queue text using GTA's native screen coordinates.
     //
-    // Coordinates are kept in the same space as the D3D
-    // viewport. No fixed 640x448 conversion is applied.
+    // WritingOwnText prevents this call from being captured
+    // by HookPrintString as original mod data.
     // --------------------------------------------------------
 
     void QueueNativeText(
@@ -1132,20 +1330,23 @@ namespace TrickHUD
                     false
                 );
 
-            // Keep GTA's returned text width in its native
-            // coordinate system, matching the working version.
             finalX -= textWidth * 0.5f;
         }
+
+        const bool previousWritingState = WritingOwnText;
+        WritingOwnText = true;
 
         CFontPrintString(
             finalX,
             finalY,
             text
         );
+
+        WritingOwnText = previousWritingState;
     }
 
     // --------------------------------------------------------
-    // Queue HUD text before the original GTA font renderer
+    // Queue captured HUD text before original GTA font renderer
     // --------------------------------------------------------
 
     void QueueTestHUDText()
@@ -1179,110 +1380,155 @@ namespace TrickHUD
         const float ringCenterY =
             ringY + RING_SIZE * 0.5f;
 
-        // Multiplier inside the transparent center of radardisc.
-        QueueNativeText(
-            "X1.5",
-            ringCenterX,
-            ringCenterY - 8.0f,
-            viewportWidth,
-            viewportHeight,
-            0.56f,
-            1.10f,
-            { 53, 173, 77, 255 },
-            true
-        );
-
-        // Current combo points below the ring.
-        QueueNativeText(
-            "1,250",
-            ringCenterX,
-            ringY + RING_SIZE + 7.0f,
-            viewportWidth,
-            viewportHeight,
-            0.56f,
-            1.10f,
-            { 255, 255, 255, 255 },
-            true
-        );
-
-        // Total player score above the ring.
-        QueueNativeText(
-            "12,450",
-            ringCenterX,
-            ringY - 43.0f,
-            viewportWidth,
-            viewportHeight,
-            0.50f,
-            0.98f,
-            { 255, 255, 255, 255 },
-            true
-        );
-
-        // Score label below the total score.
-        QueueNativeText(
-            "SCORE",
-            ringCenterX,
-            ringY - 22.0f,
-            viewportWidth,
-            viewportHeight,
-            0.36f,
-            0.75f,
-            { 255, 255, 255, 255 },
-            true
-        );
-
-        // Test trick list on the left side of the ring.
-        constexpr const char* TRICK_NAMES[] =
+        // Captured multiplier inside the transparent center.
+        if (CapturedMultiplier[0] != '\0')
         {
-            "KICKFLIP",
-            "POP SHOVE-IT",
-            "MANUAL"
-        };
+            QueueNativeText(
+                CapturedMultiplier,
+                ringCenterX,
+                ringCenterY - 8.0f,
+                viewportWidth,
+                viewportHeight,
+                0.56f,
+                1.10f,
+                { 53, 173, 77, 255 },
+                true
+            );
+        }
 
-        constexpr int TRICK_COUNT =
-            static_cast<int>(
-                sizeof(TRICK_NAMES) / sizeof(TRICK_NAMES[0])
+        // Captured current combo points below the ring.
+        if (CapturedComboPoints[0] != '\0')
+        {
+            QueueNativeText(
+                CapturedComboPoints,
+                ringCenterX,
+                ringY + RING_SIZE + 7.0f,
+                viewportWidth,
+                viewportHeight,
+                0.56f,
+                1.10f,
+                { 255, 255, 255, 255 },
+                true
+            );
+        }
+
+        // Captured total score above the ring.
+        if (CapturedTotalScore[0] != '\0')
+        {
+            QueueNativeText(
+                CapturedTotalScore,
+                ringCenterX,
+                ringY - 43.0f,
+                viewportWidth,
+                viewportHeight,
+                0.50f,
+                0.98f,
+                { 255, 255, 255, 255 },
+                true
             );
 
+            QueueNativeText(
+                "SCORE",
+                ringCenterX,
+                ringY - 22.0f,
+                viewportWidth,
+                viewportHeight,
+                0.36f,
+                0.75f,
+                { 255, 255, 255, 255 },
+                true
+            );
+        }
+
+        // Captured trick history.
         constexpr float TRICK_LINE_GAP = 19.0f;
         constexpr float TRICK_LIST_GAP = 12.0f;
 
         constexpr float TRICK_SCALE_X = 0.36f;
         constexpr float TRICK_SCALE_Y = 0.75f;
 
-        const float trickListHeight =
-            (TRICK_COUNT - 1) * TRICK_LINE_GAP;
-
-        const float trickStartY =
-            ringCenterY - trickListHeight * 0.5f;
-
         const float trickRight =
             ringX - TRICK_LIST_GAP;
 
-        for (int i = 0; i < TRICK_COUNT; ++i)
+        int visibleTricks = 0;
+
+        for (const auto& trick : CapturedTricks)
         {
-            const float textWidth =
-                GetNativeTextWidth(
-                    TRICK_NAMES[i],
+            if (trick[0] != '\0')
+                ++visibleTricks;
+        }
+
+        if (visibleTricks > 0)
+        {
+            const float trickListHeight =
+                (visibleTricks - 1) * TRICK_LINE_GAP;
+
+            const float trickStartY =
+                ringCenterY - trickListHeight * 0.5f;
+
+            int visibleIndex = 0;
+
+            // The history array stores the newest trick first.
+            // Render the oldest visible entry at the top.
+            for (int i = visibleTricks - 1; i >= 0; --i)
+            {
+                const char* trick =
+                    CapturedTricks[i].data();
+
+                if (!trick || !*trick)
+                    continue;
+
+                const float textWidth =
+                    GetNativeTextWidth(
+                        trick,
+                        TRICK_SCALE_X,
+                        TRICK_SCALE_Y
+                    );
+
+                const float textPixelX =
+                    trickRight - textWidth;
+
+                QueueNativeText(
+                    trick,
+                    textPixelX,
+                    trickStartY + visibleIndex * TRICK_LINE_GAP,
+                    viewportWidth,
+                    viewportHeight,
                     TRICK_SCALE_X,
-                    TRICK_SCALE_Y
+                    TRICK_SCALE_Y,
+                    { 255, 255, 255, 255 },
+                    false
                 );
 
-            // Use the width returned by GTA directly.
-            // Do not convert it to another coordinate system.
-            const float textPixelX =
-                trickRight - textWidth;
+                ++visibleIndex;
+            }
+        }
+    }
 
-            QueueNativeText(
-                TRICK_NAMES[i],
-                textPixelX,
-                trickStartY + i * TRICK_LINE_GAP,
-                viewportWidth,
-                viewportHeight,
-                TRICK_SCALE_X,
-                TRICK_SCALE_Y,
-                { 255, 255, 255, 255 },
-                false
+    // --------------------------------------------------------
+    // Hook for GTA SA CFont::PrintString
+    // --------------------------------------------------------
+
+    void __cdecl HookPrintString(
+        float x,
+        float y,
+        const char* text)
+    {
+        if (!WritingOwnText && SkateSessionVisible)
+        {
+            CaptureSanAnSkateasText(
+                x,
+                y,
+                text
+            );
+        }
+
+        if (OriginalPrintString)
+        {
+            OriginalPrintString(
+                x,
+                y,
+                text
             );
         }
     }
@@ -1362,8 +1608,6 @@ namespace TrickHUD
             FALSE
         );
 
-        // Native GTA font is rendered separately by HookDrawFonts.
-        // This function draws only the ring and its ripple.
         DrawTestRing(device, viewport);
 
         stateBlock->Apply();
@@ -1376,7 +1620,6 @@ namespace TrickHUD
 
     HRESULT WINAPI HookEndScene(IDirect3DDevice9* device)
     {
-        // Update the mirrored session state once per EndScene.
         UpdateSkateSession();
 
         DrawTestHUD(device);
@@ -1500,7 +1743,51 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Install GTA SA native font hook
+    // Install GTA SA CFont::PrintString hook
+    // --------------------------------------------------------
+
+    bool InstallPrintStringHook()
+    {
+        void* printStringAddress =
+            reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING);
+
+        MH_STATUS status = MH_CreateHook(
+            printStringAddress,
+            &HookPrintString,
+            reinterpret_cast<void**>(&OriginalPrintString)
+        );
+
+        if (status != MH_OK)
+        {
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] CFont::PrintString hook creation failed.\n"
+            );
+
+            return false;
+        }
+
+        status = MH_EnableHook(printStringAddress);
+
+        if (status != MH_OK)
+        {
+            MH_RemoveHook(printStringAddress);
+
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] CFont::PrintString hook activation failed.\n"
+            );
+
+            return false;
+        }
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] CFont::PrintString hook installed.\n"
+        );
+
+        return true;
+    }
+
+    // --------------------------------------------------------
+    // Install GTA SA CFont::DrawFonts hook
     // --------------------------------------------------------
 
     bool InstallDrawFontsHook()
@@ -1517,7 +1804,7 @@ namespace TrickHUD
         if (status != MH_OK)
         {
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] CFont hook creation failed.\n"
+                L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook creation failed.\n"
             );
 
             return false;
@@ -1530,7 +1817,7 @@ namespace TrickHUD
             MH_RemoveHook(drawFontsAddress);
 
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] CFont hook activation failed.\n"
+                L"[SanAnSkateasTrickHUD] CFont::DrawFonts hook activation failed.\n"
             );
 
             return false;
@@ -1549,7 +1836,6 @@ namespace TrickHUD
 
     DWORD WINAPI InitializeThread(LPVOID)
     {
-        // Load XInput before the rendering hooks are installed.
         InitializeXInput();
 
         if (MH_Initialize() != MH_OK)
@@ -1561,10 +1847,20 @@ namespace TrickHUD
             return 1;
         }
 
+        if (!InstallPrintStringHook())
+        {
+            MH_Uninitialize();
+            return 1;
+        }
+
         if (!InstallDrawFontsHook())
         {
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] CFont hook installation failed.\n"
+            MH_DisableHook(
+                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
+            );
+
+            MH_RemoveHook(
+                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
             );
 
             MH_Uninitialize();
@@ -1573,16 +1869,20 @@ namespace TrickHUD
 
         if (!InstallEndSceneHook())
         {
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] EndScene hook installation failed.\n"
-            );
-
             MH_DisableHook(
                 reinterpret_cast<void*>(ADDRESS_CFONT_DRAW_FONTS)
             );
 
             MH_RemoveHook(
                 reinterpret_cast<void*>(ADDRESS_CFONT_DRAW_FONTS)
+            );
+
+            MH_DisableHook(
+                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
+            );
+
+            MH_RemoveHook(
+                reinterpret_cast<void*>(ADDRESS_CFONT_PRINT_STRING)
             );
 
             MH_Uninitialize();

@@ -17,8 +17,21 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(MinHook)
 
+FetchContent_Declare(
+    stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(stb)
+
 add_library(SanAnSkateasTrickHUD SHARED
     src/main.cpp
+)
+
+target_include_directories(SanAnSkateasTrickHUD PRIVATE
+    ${stb_SOURCE_DIR}
 )
 
 target_compile_definitions(SanAnSkateasTrickHUD PRIVATE

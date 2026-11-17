@@ -9,6 +9,15 @@
 #include <array>
 #include <cstdint>
 #include <cstddef>
+#include <vector>
+#include <cmath>
+#include <cstdio>
+#include <algorithm>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
+#pragma comment(lib, "d3d9.lib")
 
 // ============================================================
 // SanAnSkateasTrickHUD
@@ -28,6 +37,50 @@ namespace TrickHUD
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
 
     EndSceneFunction OriginalEndScene = nullptr;
+
+    // --------------------------------------------------------
+    // HUD configuration
+    // --------------------------------------------------------
+
+    constexpr float TEST_PROGRESS = 0.68f;
+
+    constexpr float RING_SIZE = 112.0f;
+    constexpr float RING_MARGIN_RIGHT = 28.0f;
+    constexpr float RING_MARGIN_BOTTOM = 65.0f;
+
+    constexpr int RING_SEGMENTS = 128;
+
+    constexpr D3DCOLOR COLOR_RING_FILL =
+        D3DCOLOR_ARGB(255, 53, 173, 77);
+
+    constexpr D3DCOLOR COLOR_RING_EMPTY =
+        D3DCOLOR_ARGB(150, 13, 47, 25);
+
+    // --------------------------------------------------------
+    // Texture resources
+    // --------------------------------------------------------
+
+    IDirect3DTexture9* RingTexture = nullptr;
+    IDirect3DDevice9* TextureDevice = nullptr;
+
+    bool TextureLoadAttempted = false;
+
+    // --------------------------------------------------------
+    // 2D vertex format
+    // --------------------------------------------------------
+
+    struct Vertex
+    {
+        float x;
+        float y;
+        float z;
+        float rhw;
+        D3DCOLOR color;
+        float u;
+        float v;
+    };
+
+    constexpr DWORD MAX_VERTICES = 8 * 5 * 7 * 6;
 
     // --------------------------------------------------------
     // Simple original 5x7 bitmap font
@@ -90,22 +143,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // 2D vertex format
-    // --------------------------------------------------------
-
-    struct Vertex
-    {
-        float x;
-        float y;
-        float z;
-        float rhw;
-        D3DCOLOR color;
-    };
-
-    constexpr DWORD MAX_VERTICES = 8 * 5 * 7 * 6;
-
-    // --------------------------------------------------------
-    // Build bitmap text geometry
+    // Bitmap text geometry
     // --------------------------------------------------------
 
     void DrawBitmapText(
@@ -153,13 +191,13 @@ namespace TrickHUD
 
                         const Vertex quad[6] =
                         {
-                            { left,  top,    0.0f, 1.0f, color },
-                            { right, top,    0.0f, 1.0f, color },
-                            { left,  bottom, 0.0f, 1.0f, color },
+                            { left,  top,    0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { right, top,    0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { left,  bottom, 0.0f, 1.0f, color, 0.0f, 0.0f },
 
-                            { left,  bottom, 0.0f, 1.0f, color },
-                            { right, top,    0.0f, 1.0f, color },
-                            { right, bottom, 0.0f, 1.0f, color }
+                            { left,  bottom, 0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { right, top,    0.0f, 1.0f, color, 0.0f, 0.0f },
+                            { right, bottom, 0.0f, 1.0f, color, 0.0f, 0.0f }
                         };
 
                         for (int i = 0; i < 6; ++i)
@@ -184,6 +222,645 @@ namespace TrickHUD
             vertexCount / 3,
             vertices.data(),
             sizeof(Vertex)
+        );
+    }
+
+    // --------------------------------------------------------
+    // Find game directory and external texture
+    // --------------------------------------------------------
+
+    bool GetTexturePath(wchar_t* output, DWORD outputSize)
+    {
+        if (!output || outputSize == 0)
+            return false;
+
+        DWORD length = GetModuleFileNameW(
+            nullptr,
+            output,
+            outputSize
+        );
+
+        if (length == 0 || length >= outputSize)
+            return false;
+
+        wchar_t* lastSlash = wcsrchr(output, L'\\');
+
+        if (!lastSlash)
+            return false;
+
+        *(lastSlash + 1) = L'\0';
+
+        if (wcscat_s(
+            output,
+            outputSize,
+            L"SanAnskateas\\TrickHUD\\radardisc.png") != 0)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    // --------------------------------------------------------
+    // Convert PNG luminance into a texture alpha mask
+    //
+    // Supports:
+    // - Bright ring on dark background.
+    // - Dark ring on bright background.
+    // - Ring with transparent background.
+    //
+    // RGB color is supplied later by Direct3D vertex tint.
+    // --------------------------------------------------------
+
+    bool CreateRingTexture(
+        IDirect3DDevice9* device,
+        const wchar_t* path)
+    {
+        if (!device || !path)
+            return false;
+
+        FILE* file = nullptr;
+
+        if (_wfopen_s(&file, path, L"rb") != 0 || !file)
+            return false;
+
+        int width = 0;
+        int height = 0;
+        int sourceChannels = 0;
+
+        unsigned char* pixels = stbi_load_from_file(
+            file,
+            &width,
+            &height,
+            &sourceChannels,
+            4
+        );
+
+        fclose(file);
+
+        if (!pixels || width <= 0 || height <= 0)
+        {
+            if (pixels)
+                stbi_image_free(pixels);
+
+            return false;
+        }
+
+        // Inspect image corners to determine mask polarity.
+        unsigned int cornerLuminance = 0;
+        unsigned int validCorners = 0;
+
+        const int cornerCoordinates[4][2] =
+        {
+            { 0, 0 },
+            { width - 1, 0 },
+            { 0, height - 1 },
+            { width - 1, height - 1 }
+        };
+
+        for (int i = 0; i < 4; ++i)
+        {
+            const int x = cornerCoordinates[i][0];
+            const int y = cornerCoordinates[i][1];
+
+            const unsigned char* pixel =
+                pixels + (y * width + x) * 4;
+
+            if (pixel[3] == 0)
+                continue;
+
+            const unsigned int luminance =
+                (pixel[0] * 299u +
+                 pixel[1] * 587u +
+                 pixel[2] * 114u) / 1000u;
+
+            cornerLuminance += luminance;
+            ++validCorners;
+        }
+
+        bool invertMask = false;
+
+        if (validCorners > 0)
+        {
+            const unsigned int average =
+                cornerLuminance / validCorners;
+
+            invertMask = average > 127;
+        }
+
+        IDirect3DTexture9* texture = nullptr;
+
+        HRESULT result = device->CreateTexture(
+            static_cast<UINT>(width),
+            static_cast<UINT>(height),
+            1,
+            0,
+            D3DFMT_A8R8G8B8,
+            D3DPOOL_MANAGED,
+            &texture,
+            nullptr
+        );
+
+        if (FAILED(result) || !texture)
+        {
+            stbi_image_free(pixels);
+            return false;
+        }
+
+        D3DLOCKED_RECT locked{};
+
+        result = texture->LockRect(
+            0,
+            &locked,
+            nullptr,
+            0
+        );
+
+        if (FAILED(result))
+        {
+            texture->Release();
+            stbi_image_free(pixels);
+            return false;
+        }
+
+        for (int y = 0; y < height; ++y)
+        {
+            DWORD* destination =
+                reinterpret_cast<DWORD*>(
+                    static_cast<unsigned char*>(locked.pBits)
+                    + y * locked.Pitch
+                );
+
+            for (int x = 0; x < width; ++x)
+            {
+                const unsigned char* source =
+                    pixels + (y * width + x) * 4;
+
+                const unsigned int luminance =
+                    (source[0] * 299u +
+                     source[1] * 587u +
+                     source[2] * 114u) / 1000u;
+
+                const unsigned int mask =
+                    invertMask
+                    ? 255u - luminance
+                    : luminance;
+
+                const unsigned int alpha =
+                    (mask * source[3]) / 255u;
+
+                destination[x] = D3DCOLOR_ARGB(
+                    alpha,
+                    255,
+                    255,
+                    255
+                );
+            }
+        }
+
+        texture->UnlockRect(0);
+
+        stbi_image_free(pixels);
+
+        RingTexture = texture;
+
+        if (TextureDevice)
+            TextureDevice->Release();
+
+        TextureDevice = device;
+        TextureDevice->AddRef();
+
+        return true;
+    }
+
+    // --------------------------------------------------------
+    // Load texture once for the current D3D device
+    // --------------------------------------------------------
+
+    bool EnsureRingTexture(IDirect3DDevice9* device)
+    {
+        if (!device)
+            return false;
+
+        if (RingTexture && TextureDevice == device)
+            return true;
+
+        if (RingTexture)
+        {
+            RingTexture->Release();
+            RingTexture = nullptr;
+        }
+
+        if (TextureDevice)
+        {
+            TextureDevice->Release();
+            TextureDevice = nullptr;
+        }
+
+        TextureLoadAttempted = true;
+
+        wchar_t path[MAX_PATH]{};
+
+        if (!GetTexturePath(path, MAX_PATH))
+            return false;
+
+        if (!CreateRingTexture(device, path))
+        {
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] radardisc.png loading failed.\n"
+            );
+
+            return false;
+        }
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] radardisc.png loaded successfully.\n"
+        );
+
+        return true;
+    }
+
+    // --------------------------------------------------------
+    // Set fixed-function texture rendering states
+    // --------------------------------------------------------
+
+    void ConfigureTextureRendering(IDirect3DDevice9* device)
+    {
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLOROP,
+            D3DTOP_MODULATE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLORARG1,
+            D3DTA_TEXTURE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLORARG2,
+            D3DTA_DIFFUSE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAOP,
+            D3DTOP_MODULATE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAARG1,
+            D3DTA_TEXTURE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAARG2,
+            D3DTA_DIFFUSE
+        );
+
+        device->SetSamplerState(
+            0,
+            D3DSAMP_MINFILTER,
+            D3DTEXF_LINEAR
+        );
+
+        device->SetSamplerState(
+            0,
+            D3DSAMP_MAGFILTER,
+            D3DTEXF_LINEAR
+        );
+
+        device->SetSamplerState(
+            0,
+            D3DSAMP_MIPFILTER,
+            D3DTEXF_NONE
+        );
+
+        device->SetSamplerState(
+            0,
+            D3DSAMP_ADDRESSU,
+            D3DTADDRESS_CLAMP
+        );
+
+        device->SetSamplerState(
+            0,
+            D3DSAMP_ADDRESSV,
+            D3DTADDRESS_CLAMP
+        );
+    }
+
+    // --------------------------------------------------------
+    // Draw complete textured ring
+    // --------------------------------------------------------
+
+    void DrawRingQuad(
+        IDirect3DDevice9* device,
+        float x,
+        float y,
+        float size,
+        D3DCOLOR color)
+    {
+        const float right = x + size;
+        const float bottom = y + size;
+
+        const Vertex vertices[6] =
+        {
+            { x,     y,      0.0f, 1.0f, color, 0.0f, 0.0f },
+            { right, y,      0.0f, 1.0f, color, 1.0f, 0.0f },
+            { x,     bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
+
+            { x,     bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
+            { right, y,      0.0f, 1.0f, color, 1.0f, 0.0f },
+            { right, bottom, 0.0f, 1.0f, color, 1.0f, 1.0f }
+        };
+
+        device->DrawPrimitiveUP(
+            D3DPT_TRIANGLELIST,
+            2,
+            vertices,
+            sizeof(Vertex)
+        );
+    }
+
+    // --------------------------------------------------------
+    // Draw progress using a textured triangle fan
+    //
+    // Progress starts at the top and moves clockwise.
+    // --------------------------------------------------------
+
+    void DrawProgressWedge(
+        IDirect3DDevice9* device,
+        float x,
+        float y,
+        float size,
+        float progress,
+        D3DCOLOR color)
+    {
+        if (!device)
+            return;
+
+        progress = std::clamp(progress, 0.0f, 1.0f);
+
+        if (progress <= 0.0f)
+            return;
+
+        if (progress >= 1.0f)
+        {
+            DrawRingQuad(
+                device,
+                x,
+                y,
+                size,
+                color
+            );
+
+            return;
+        }
+
+        const float centerX = x + size * 0.5f;
+        const float centerY = y + size * 0.5f;
+
+        std::vector<Vertex> vertices;
+
+        const int segmentCount = static_cast<int>(
+            std::ceil(RING_SEGMENTS * progress)
+        );
+
+        vertices.reserve(segmentCount * 3);
+
+        const Vertex center =
+        {
+            centerX,
+            centerY,
+            0.0f,
+            1.0f,
+            color,
+            0.5f,
+            0.5f
+        };
+
+        const float radius = size * 0.5f;
+
+        const float endAngle =
+            -1.57079632679f + progress * 6.28318530718f;
+
+        for (int i = 0; i < segmentCount; ++i)
+        {
+            const float angle1 =
+                -1.57079632679f +
+                (endAngle + 1.57079632679f) *
+                static_cast<float>(i) / segmentCount;
+
+            const float angle2 =
+                -1.57079632679f +
+                (endAngle + 1.57079632679f) *
+                static_cast<float>(i + 1) / segmentCount;
+
+            const float u1 = 0.5f + std::cos(angle1) * 0.5f;
+            const float v1 = 0.5f + std::sin(angle1) * 0.5f;
+
+            const float u2 = 0.5f + std::cos(angle2) * 0.5f;
+            const float v2 = 0.5f + std::sin(angle2) * 0.5f;
+
+            const Vertex first =
+            {
+                centerX + std::cos(angle1) * radius,
+                centerY + std::sin(angle1) * radius,
+                0.0f,
+                1.0f,
+                color,
+                u1,
+                v1
+            };
+
+            const Vertex second =
+            {
+                centerX + std::cos(angle2) * radius,
+                centerY + std::sin(angle2) * radius,
+                0.0f,
+                1.0f,
+                color,
+                u2,
+                v2
+            };
+
+            vertices.push_back(center);
+            vertices.push_back(first);
+            vertices.push_back(second);
+        }
+
+        if (!vertices.empty())
+        {
+            device->DrawPrimitiveUP(
+                D3DPT_TRIANGLELIST,
+                static_cast<UINT>(vertices.size() / 3),
+                vertices.data(),
+                sizeof(Vertex)
+            );
+        }
+    }
+
+    // --------------------------------------------------------
+    // Small water-like ripple at progress endpoint
+    // --------------------------------------------------------
+
+    void DrawRippleCircle(
+        IDirect3DDevice9* device,
+        float centerX,
+        float centerY,
+        float radius,
+        D3DCOLOR color)
+    {
+        constexpr int SEGMENTS = 20;
+
+        std::array<Vertex, SEGMENTS + 1> vertices{};
+
+        for (int i = 0; i <= SEGMENTS; ++i)
+        {
+            const float angle =
+                static_cast<float>(i) *
+                6.28318530718f / SEGMENTS;
+
+            vertices[i] =
+            {
+                centerX + std::cos(angle) * radius,
+                centerY + std::sin(angle) * radius,
+                0.0f,
+                1.0f,
+                color,
+                0.0f,
+                0.0f
+            };
+        }
+
+        device->DrawPrimitiveUP(
+            D3DPT_LINESTRIP,
+            SEGMENTS,
+            vertices.data(),
+            sizeof(Vertex)
+        );
+    }
+
+    void DrawProgressRipple(
+        IDirect3DDevice9* device,
+        float x,
+        float y,
+        float size,
+        float progress)
+    {
+        if (progress <= 0.0f || progress >= 1.0f)
+            return;
+
+        const float angle =
+            -1.57079632679f +
+            progress * 6.28318530718f;
+
+        const float centerX =
+            x + size * 0.5f +
+            std::cos(angle) * size * 0.39f;
+
+        const float centerY =
+            y + size * 0.5f +
+            std::sin(angle) * size * 0.39f;
+
+        DrawRippleCircle(
+            device,
+            centerX,
+            centerY,
+            3.0f,
+            D3DCOLOR_ARGB(125, 100, 230, 130)
+        );
+
+        DrawRippleCircle(
+            device,
+            centerX,
+            centerY,
+            5.0f,
+            D3DCOLOR_ARGB(65, 100, 230, 130)
+        );
+    }
+
+    // --------------------------------------------------------
+    // Draw test ring
+    // --------------------------------------------------------
+
+    void DrawTestRing(
+        IDirect3DDevice9* device,
+        const D3DVIEWPORT9& viewport)
+    {
+        if (!device || !EnsureRingTexture(device))
+            return;
+
+        const float size = RING_SIZE;
+
+        const float x =
+            static_cast<float>(viewport.X + viewport.Width)
+            - RING_MARGIN_RIGHT - size;
+
+        const float y =
+            static_cast<float>(viewport.Y + viewport.Height)
+            - RING_MARGIN_BOTTOM - size;
+
+        device->SetTexture(0, RingTexture);
+
+        ConfigureTextureRendering(device);
+
+        // Semi-transparent empty ring.
+        DrawRingQuad(
+            device,
+            x,
+            y,
+            size,
+            COLOR_RING_EMPTY
+        );
+
+        // Green progress.
+        DrawProgressWedge(
+            device,
+            x,
+            y,
+            size,
+            TEST_PROGRESS,
+            COLOR_RING_FILL
+        );
+
+        // Small ripple at the end of the progress.
+        device->SetTexture(0, nullptr);
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLOROP,
+            D3DTOP_SELECTARG1
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLORARG1,
+            D3DTA_DIFFUSE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAOP,
+            D3DTOP_SELECTARG1
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAARG1,
+            D3DTA_DIFFUSE
+        );
+
+        DrawProgressRipple(
+            device,
+            x,
+            y,
+            size,
+            TEST_PROGRESS
         );
     }
 
@@ -217,7 +894,9 @@ namespace TrickHUD
         device->SetVertexShader(nullptr);
 
         device->SetFVF(
-            D3DFVF_XYZRHW | D3DFVF_DIFFUSE
+            D3DFVF_XYZRHW |
+            D3DFVF_DIFFUSE |
+            D3DFVF_TEX1
         );
 
         device->SetRenderState(D3DRS_LIGHTING, FALSE);
@@ -226,10 +905,12 @@ namespace TrickHUD
         device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
 
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+
         device->SetRenderState(
             D3DRS_SRCBLEND,
             D3DBLEND_SRCALPHA
         );
+
         device->SetRenderState(
             D3DRS_DESTBLEND,
             D3DBLEND_INVSRCALPHA
@@ -240,6 +921,36 @@ namespace TrickHUD
             FALSE
         );
 
+        // Draw ring first.
+        DrawTestRing(device, viewport);
+
+        // Original test text.
+        device->SetTexture(0, nullptr);
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLOROP,
+            D3DTOP_SELECTARG1
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_COLORARG1,
+            D3DTA_DIFFUSE
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAOP,
+            D3DTOP_SELECTARG1
+        );
+
+        device->SetTextureStageState(
+            0,
+            D3DTSS_ALPHAARG1,
+            D3DTA_DIFFUSE
+        );
+
         constexpr float SCALE = 2.5f;
 
         constexpr float TEXT_WIDTH = 47.0f * SCALE;
@@ -248,42 +959,61 @@ namespace TrickHUD
         constexpr float MARGIN_RIGHT = 28.0f;
         constexpr float MARGIN_BOTTOM = 38.0f;
 
-        const float x =
+        const float textX =
             static_cast<float>(viewport.X + viewport.Width)
             - MARGIN_RIGHT - TEXT_WIDTH;
 
-        const float y =
+        const float textY =
             static_cast<float>(viewport.Y + viewport.Height)
             - MARGIN_BOTTOM - TEXT_HEIGHT;
 
-        // Shadow
+        // Shadow.
         DrawBitmapText(
-            device, "TRICK HUD",
-            x, y, SCALE,
+            device,
+            "TRICK HUD",
+            textX,
+            textY,
+            SCALE,
             D3DCOLOR_ARGB(180, 0, 0, 0),
-            2.0f, 2.0f
+            2.0f,
+            2.0f
         );
 
-        // Black outline
+        // Black outline.
         const D3DCOLOR outline =
             D3DCOLOR_ARGB(255, 0, 0, 0);
 
-        DrawBitmapText(device, "TRICK HUD",
-            x, y, SCALE, outline, -1.0f, 0.0f);
-
-        DrawBitmapText(device, "TRICK HUD",
-            x, y, SCALE, outline, 1.0f, 0.0f);
-
-        DrawBitmapText(device, "TRICK HUD",
-            x, y, SCALE, outline, 0.0f, -1.0f);
-
-        DrawBitmapText(device, "TRICK HUD",
-            x, y, SCALE, outline, 0.0f, 1.0f);
-
-        // Main text
         DrawBitmapText(
             device, "TRICK HUD",
-            x, y, SCALE,
+            textX, textY, SCALE, outline,
+            -1.0f, 0.0f
+        );
+
+        DrawBitmapText(
+            device, "TRICK HUD",
+            textX, textY, SCALE, outline,
+            1.0f, 0.0f
+        );
+
+        DrawBitmapText(
+            device, "TRICK HUD",
+            textX, textY, SCALE, outline,
+            0.0f, -1.0f
+        );
+
+        DrawBitmapText(
+            device, "TRICK HUD",
+            textX, textY, SCALE, outline,
+            0.0f, 1.0f
+        );
+
+        // Main text.
+        DrawBitmapText(
+            device,
+            "TRICK HUD",
+            textX,
+            textY,
+            SCALE,
             D3DCOLOR_ARGB(255, 255, 255, 255)
         );
 
@@ -316,7 +1046,10 @@ namespace TrickHUD
         LPARAM lParam)
     {
         return DefWindowProcW(
-            window, message, wParam, lParam
+            window,
+            message,
+            wParam,
+            lParam
         );
     }
 
@@ -384,7 +1117,7 @@ namespace TrickHUD
             return false;
         }
 
-        // IDirect3DDevice9::EndScene vtable index: 42
+        // IDirect3DDevice9::EndScene vtable index: 42.
         void** vtable = *reinterpret_cast<void***>(device);
         void* endSceneAddress = vtable[42];
 

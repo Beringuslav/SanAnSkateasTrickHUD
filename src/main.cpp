@@ -1,7 +1,4 @@
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-
 #include <Windows.h>
 #include <Xinput.h>
 #include <d3d9.h>
@@ -17,7 +14,6 @@
 #include <cwchar>
 #include <cstdlib>
 
-#define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
 #pragma comment(lib, "d3d9.lib")
@@ -27,13 +23,8 @@ static_assert(sizeof(void*) == 4,
 
 namespace TrickHUD
 {
-    constexpr unsigned int VERSION_MAJOR = 1;
-    constexpr unsigned int VERSION_MINOR = 0;
-    constexpr unsigned int VERSION_PATCH = 0;
-
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
     using DrawFontsFunction = void(__cdecl*)();
-    using PrintStringFunction = void(__cdecl*)(float, float, const char*);
     using ProcessCurrentStringFunction =
         short(__cdecl*)(bool, float, float, const char*);
 
@@ -107,6 +98,14 @@ namespace TrickHUD
         reinterpret_cast<GetStringWidthFunction>(ADDRESS_CFONT_GET_STRING_WIDTH);
     PrintStringFunction CFontPrintString =
         reinterpret_cast<PrintStringFunction>(ADDRESS_CFONT_PRINT_STRING);
+
+    // --------------------------------------------------------
+    // Viewport
+    // Deklaracje muszą znajdować się przed GetReferenceCoordinates().
+    // --------------------------------------------------------
+
+    D3DVIEWPORT9 LastViewport{};
+    bool HasLastViewport = false;
 
     // --------------------------------------------------------
     // Diagnostic log
@@ -307,7 +306,6 @@ namespace TrickHUD
     std::array<std::array<char, CAPTURED_TEXT_SIZE>,
         TRICK_HISTORY_COUNT> CapturedTricks{};
 
-    // Last captured trick popup and its timestamp.
     char CapturedTrickPopup[CAPTURED_TEXT_SIZE]{};
     char CapturedTrickQuality[32]{};
 
@@ -338,8 +336,6 @@ namespace TrickHUD
         strncpy_s(destination, destinationSize, source, _TRUNCATE);
     }
 
-    // The original log was recorded at 1920x1080.
-    // Convert incoming font coordinates to that reference space.
     void GetReferenceCoordinates(
         float x,
         float y,
@@ -415,7 +411,6 @@ namespace TrickHUD
         if (!text || !*text)
             return;
 
-        // Avoid adding the same string repeatedly on every rendered frame.
         if (CapturedTricks[0][0] != '\0' &&
             strcmp(CapturedTricks[0].data(), text) == 0)
         {
@@ -524,12 +519,7 @@ namespace TrickHUD
 
         GetReferenceCoordinates(x, y, referenceX, referenceY);
 
-        // ----------------------------------------------------
-        // Total score:
-        // SCORE: x=1847.679, y=231.429
-        // Value: x=1847.679, y=258.911
-        // ----------------------------------------------------
-
+        // Total score.
         if (IsNear(referenceX, 1847.679f, 12.0f))
         {
             if (IsNear(referenceY, 231.429f, 10.0f))
@@ -553,11 +543,7 @@ namespace TrickHUD
             }
         }
 
-        // ----------------------------------------------------
-        // Trick feed:
-        // x=960, y=858.214
-        // ----------------------------------------------------
-
+        // Trick feed.
         if (IsNear(referenceX, 960.0f, 12.0f) &&
             IsNear(referenceY, 858.214f, 12.0f))
         {
@@ -565,11 +551,7 @@ namespace TrickHUD
             return;
         }
 
-        // ----------------------------------------------------
-        // Combo points and multiplier:
-        // x=960, y=906.429
-        // ----------------------------------------------------
-
+        // Combo points and multiplier.
         if (IsNear(referenceX, 960.0f, 12.0f) &&
             IsNear(referenceY, 906.429f, 12.0f))
         {
@@ -577,13 +559,7 @@ namespace TrickHUD
             return;
         }
 
-        // ----------------------------------------------------
-        // Trick points popup:
-        // Text format: +44, +55, +83, etc.
-        // The popup is centered around x=960 and animates
-        // vertically, so its y coordinate is not fixed.
-        // ----------------------------------------------------
-
+        // Trick points popup.
         if (IsNear(referenceX, 960.0f, 35.0f) &&
             referenceY >= 550.0f &&
             referenceY <= 900.0f &&
@@ -599,11 +575,7 @@ namespace TrickHUD
             return;
         }
 
-        // ----------------------------------------------------
-        // Trick quality:
-        // "Clean" appears around x=1020 and animates vertically.
-        // ----------------------------------------------------
-
+        // Trick quality.
         if (IsNear(referenceX, 1021.0f, 24.0f) &&
             referenceY >= 550.0f &&
             referenceY <= 900.0f &&
@@ -908,19 +880,12 @@ namespace TrickHUD
     IDirect3DTexture9* RingTexture = nullptr;
     IDirect3DDevice9* TextureDevice = nullptr;
 
-    D3DVIEWPORT9 LastViewport{};
-    bool HasLastViewport = false;
-
     struct Vertex
     {
         float x, y, z, rhw;
         D3DCOLOR color;
         float u, v;
     };
-
-    // --------------------------------------------------------
-    // Find game directory and external texture
-    // --------------------------------------------------------
 
     bool GetTexturePath(wchar_t* output, DWORD outputSize)
     {
@@ -945,10 +910,6 @@ namespace TrickHUD
             L"SanAnskateas\\TrickHUD\\radardisc.png"
         ) == 0;
     }
-
-    // --------------------------------------------------------
-    // Convert PNG luminance into a texture alpha mask
-    // --------------------------------------------------------
 
     bool CreateRingTexture(IDirect3DDevice9* device, const wchar_t* path)
     {
@@ -1128,10 +1089,6 @@ namespace TrickHUD
 
         return true;
     }
-
-    // --------------------------------------------------------
-    // Texture rendering states
-    // --------------------------------------------------------
 
     void ConfigureTextureRendering(IDirect3DDevice9* device)
     {
@@ -1459,10 +1416,6 @@ namespace TrickHUD
         float ringCenterX = ringX + RING_SIZE * 0.5f;
         float ringCenterY = ringY + RING_SIZE * 0.5f;
 
-        // ----------------------------------------------------
-        // Multiplier
-        // ----------------------------------------------------
-
         if (CapturedMultiplier[0] != '\0')
         {
             QueueNativeText(
@@ -1477,10 +1430,6 @@ namespace TrickHUD
                 true
             );
         }
-
-        // ----------------------------------------------------
-        // Total score and SCORE label
-        // ----------------------------------------------------
 
         if (CapturedTotalScore[0] != '\0')
         {
@@ -1508,10 +1457,6 @@ namespace TrickHUD
                 true
             );
         }
-
-        // ----------------------------------------------------
-        // Trick history
-        // ----------------------------------------------------
 
         constexpr float TRICK_LINE_GAP = 19.0f;
         constexpr float TRICK_LIST_GAP = 12.0f;
@@ -1566,10 +1511,6 @@ namespace TrickHUD
             }
         }
 
-        // ----------------------------------------------------
-        // Trick points popup
-        // ----------------------------------------------------
-
         ULONGLONG now = GetTickCount64();
 
         if (CapturedTrickPopup[0] != '\0' &&
@@ -1589,10 +1530,6 @@ namespace TrickHUD
             );
         }
 
-        // ----------------------------------------------------
-        // Trick quality
-        // ----------------------------------------------------
-
         if (CapturedTrickQuality[0] != '\0' &&
             TrickQualityTime != 0 &&
             now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
@@ -1609,10 +1546,6 @@ namespace TrickHUD
                 true
             );
         }
-
-        // ----------------------------------------------------
-        // Combo points
-        // ----------------------------------------------------
 
         if (CapturedComboPoints[0] != '\0')
         {
@@ -1631,7 +1564,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Hook: GTA SA CFont::ProcessCurrentString
+    // Hook: CFont::ProcessCurrentString
     // --------------------------------------------------------
 
     short __cdecl HookProcessCurrentString(
@@ -1659,7 +1592,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Hook: GTA SA CFont::DrawFonts
+    // Hook: CFont::DrawFonts
     // --------------------------------------------------------
 
     void __cdecl HookDrawFonts()
@@ -2057,7 +1990,6 @@ BOOL APIENTRY DllMain(
     }
 
     case DLL_PROCESS_DETACH:
-        // No complex cleanup inside DllMain.
         break;
 
     default:

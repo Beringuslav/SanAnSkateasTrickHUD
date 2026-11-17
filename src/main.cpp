@@ -112,8 +112,22 @@ namespace TrickHUD
     // --------------------------------------------------------
 
     FILE* DebugLogFile = nullptr;
-    volatile LONG DebugCallCount = 0;
-    constexpr LONG DEBUG_MAX_CALLS = 120;
+
+    constexpr LONG DEBUG_MAX_UNIQUE_CALLS = 1000;
+    constexpr size_t DEBUG_TEXT_SIZE = 257;
+
+    struct DebugEntry
+    {
+        bool print = false;
+        float x = 0.0f;
+        float y = 0.0f;
+        char text[DEBUG_TEXT_SIZE]{};
+        unsigned int repetitions = 1;
+    };
+
+    std::vector<DebugEntry> DebugEntries;
+    LONG DebugUniqueCallCount = 0;
+    bool DebugSessionActive = false;
 
     void InitializeDebugLog()
     {
@@ -138,32 +152,142 @@ namespace TrickHUD
 
         if (DebugLogFile)
         {
-            fprintf(DebugLogFile,
+            fprintf(
+                DebugLogFile,
                 "SanAnSkateasTrickHUD - ProcessCurrentString diagnostics\n"
                 "Target: GTA San Andreas 1.0 US\n"
-                "Hook address: 0x%08X\n\n",
-                ADDRESS_CFONT_PROCESS_CURRENT_STRING);
+                "Hook address: 0x%08X\n"
+                "Logging starts when SkateSessionVisible becomes ON.\n"
+                "Maximum unique entries per session: %ld\n\n",
+                ADDRESS_CFONT_PROCESS_CURRENT_STRING,
+                DEBUG_MAX_UNIQUE_CALLS
+            );
+
             fflush(DebugLogFile);
         }
+    }
+
+    bool IsSameDebugEntry(
+        const DebugEntry& entry,
+        bool print,
+        float x,
+        float y,
+        const char* text)
+    {
+        if (entry.print != print ||
+            entry.x != x ||
+            entry.y != y)
+        {
+            return false;
+        }
+
+        const char* safeText = text ? text : "<null>";
+
+        return strcmp(entry.text, safeText) == 0;
+    }
+
+    void BeginDebugSession()
+    {
+        DebugEntries.clear();
+        DebugUniqueCallCount = 0;
+        DebugSessionActive = true;
+
+        if (DebugLogFile)
+        {
+            fprintf(
+                DebugLogFile,
+                "\n========== SKATE SESSION ON ==========\n"
+            );
+            fflush(DebugLogFile);
+        }
+    }
+
+    void EndDebugSession()
+    {
+        if (!DebugSessionActive)
+            return;
+
+        if (DebugLogFile)
+        {
+            fprintf(
+                DebugLogFile,
+                "\n---------- REPEATED CALL SUMMARY ----------\n"
+            );
+
+            for (const DebugEntry& entry : DebugEntries)
+            {
+                if (entry.repetitions <= 1)
+                    continue;
+
+                fprintf(
+                    DebugLogFile,
+                    "repetitions=%u | print=%d | x=%.3f | y=%.3f | text=\"%s\"\n",
+                    entry.repetitions,
+                    entry.print ? 1 : 0,
+                    entry.x,
+                    entry.y,
+                    entry.text
+                );
+            }
+
+            fprintf(
+                DebugLogFile,
+                "Unique entries recorded: %ld\n"
+                "========== SKATE SESSION OFF ==========\n\n",
+                DebugUniqueCallCount
+            );
+
+            fflush(DebugLogFile);
+        }
+
+        DebugSessionActive = false;
     }
 
     void LogProcessCurrentString(
         bool print, float x, float y, const char* text)
     {
-        LONG callNumber = InterlockedIncrement(&DebugCallCount);
-
-        if (callNumber > DEBUG_MAX_CALLS || !DebugLogFile)
+        if (!DebugSessionActive || !DebugLogFile)
             return;
+
+        const char* safeText = text ? text : "<null>";
+
+        for (DebugEntry& entry : DebugEntries)
+        {
+            if (IsSameDebugEntry(entry, print, x, y, safeText))
+            {
+                ++entry.repetitions;
+                return;
+            }
+        }
+
+        if (DebugUniqueCallCount >= DEBUG_MAX_UNIQUE_CALLS)
+            return;
+
+        DebugEntry entry{};
+        entry.print = print;
+        entry.x = x;
+        entry.y = y;
+
+        strncpy_s(
+            entry.text,
+            sizeof(entry.text),
+            safeText,
+            _TRUNCATE
+        );
+
+        entry.repetitions = 1;
+
+        DebugEntries.push_back(entry);
+        ++DebugUniqueCallCount;
 
         fprintf(
             DebugLogFile,
-            "[%03ld] print=%d | x=%.3f | y=%.3f | text=\"%.*s\"\n",
-            callNumber,
+            "[%04ld] print=%d | x=%.3f | y=%.3f | text=\"%s\"\n",
+            DebugUniqueCallCount,
             print ? 1 : 0,
             x,
             y,
-            256,
-            text ? text : "<null>"
+            entry.text
         );
 
         fflush(DebugLogFile);
@@ -574,12 +698,16 @@ namespace TrickHUD
         if (SkateSessionVisible)
         {
             ResetCapturedHudText();
+            BeginDebugSession();
+
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] Skate session ON.\n"
             );
         }
         else
         {
+            EndDebugSession();
+
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] Skate session OFF.\n"
             );
@@ -1290,11 +1418,12 @@ namespace TrickHUD
         float y,
         const char* text)
     {
-        LogProcessCurrentString(print, x, y, text);
-
-        if (print && !WritingOwnText && SkateSessionVisible)
+        if (!WritingOwnText && SkateSessionVisible)
         {
-            CaptureSanAnSkateasText(x, y, text);
+            LogProcessCurrentString(print, x, y, text);
+
+            if (print)
+                CaptureSanAnSkateasText(x, y, text);
         }
 
         if (OriginalProcessCurrentString)

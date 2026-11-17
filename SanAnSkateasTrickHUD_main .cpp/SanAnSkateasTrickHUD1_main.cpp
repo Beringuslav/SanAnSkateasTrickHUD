@@ -1,3 +1,4 @@
+
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
@@ -129,7 +130,7 @@ namespace TrickHUD
 
     constexpr float TEST_PROGRESS = 0.68f;
 
-    constexpr float RING_SIZE = 112.0f;
+    constexpr float RING_SIZE = 128.0f;
     constexpr float RING_MARGIN_RIGHT = 28.0f;
     constexpr float RING_MARGIN_BOTTOM = 65.0f;
 
@@ -775,7 +776,10 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Queue text using GTA's native screen coordinates
+    // Queue text using GTA's native screen coordinates.
+    //
+    // Coordinates are kept in the same space as the D3D
+    // viewport. No fixed 640x448 conversion is applied.
     // --------------------------------------------------------
 
     void QueueNativeText(
@@ -801,12 +805,6 @@ namespace TrickHUD
             color
         );
 
-        // IMPORTANT:
-        // CFont::PrintString uses GTA screen coordinates.
-        // Do not convert these values to a 640x448 coordinate
-        // system. The ring is positioned in viewport pixels,
-        // so the text must use the same screen coordinates.
-
         float finalX = pixelX;
         const float finalY = pixelY;
 
@@ -819,8 +817,8 @@ namespace TrickHUD
                     false
                 );
 
-            // GetStringWidth already returns the width in
-            // the coordinate system used by CFont.
+            // Keep GTA's returned text width in its native
+            // coordinate system, matching the previous version.
             finalX -= textWidth * 0.5f;
         }
 
@@ -867,11 +865,11 @@ namespace TrickHUD
         QueueNativeText(
             "X1.5",
             ringCenterX,
-            ringCenterY - 7.0f,
+            ringCenterY - 8.0f,
             viewportWidth,
             viewportHeight,
-            0.48f,
-            0.95f,
+            0.56f,
+            1.10f,
             { 53, 173, 77, 255 },
             true
         );
@@ -880,11 +878,11 @@ namespace TrickHUD
         QueueNativeText(
             "1,250",
             ringCenterX,
-            ringY + RING_SIZE + 5.0f,
+            ringY + RING_SIZE + 7.0f,
             viewportWidth,
             viewportHeight,
-            0.48f,
-            0.95f,
+            0.56f,
+            1.10f,
             { 255, 255, 255, 255 },
             true
         );
@@ -893,11 +891,11 @@ namespace TrickHUD
         QueueNativeText(
             "12,450",
             ringCenterX,
-            ringY - 25.0f,
+            ringY - 43.0f,
             viewportWidth,
             viewportHeight,
-            0.43f,
-            0.85f,
+            0.50f,
+            0.98f,
             { 255, 255, 255, 255 },
             true
         );
@@ -906,11 +904,11 @@ namespace TrickHUD
         QueueNativeText(
             "SCORE",
             ringCenterX,
-            ringY - 10.0f,
+            ringY - 22.0f,
             viewportWidth,
             viewportHeight,
-            0.30f,
-            0.65f,
+            0.36f,
+            0.75f,
             { 255, 255, 255, 255 },
             true
         );
@@ -928,8 +926,11 @@ namespace TrickHUD
                 sizeof(TRICK_NAMES) / sizeof(TRICK_NAMES[0])
             );
 
-        constexpr float TRICK_LINE_GAP = 15.0f;
-        constexpr float TRICK_LIST_GAP = 10.0f;
+        constexpr float TRICK_LINE_GAP = 19.0f;
+        constexpr float TRICK_LIST_GAP = 12.0f;
+
+        constexpr float TRICK_SCALE_X = 0.36f;
+        constexpr float TRICK_SCALE_Y = 0.75f;
 
         const float trickListHeight =
             (TRICK_COUNT - 1) * TRICK_LINE_GAP;
@@ -945,12 +946,14 @@ namespace TrickHUD
             const float textWidth =
                 GetNativeTextWidth(
                     TRICK_NAMES[i],
-                    0.30f,
-                    0.65f
+                    TRICK_SCALE_X,
+                    TRICK_SCALE_Y
                 );
 
-            // Both values are already in GTA screen coordinates.
-            const float textPixelX = trickRight - textWidth;
+            // Use the width returned by GTA directly.
+            // Do not convert it to another coordinate system.
+            const float textPixelX =
+                trickRight - textWidth;
 
             QueueNativeText(
                 TRICK_NAMES[i],
@@ -958,8 +961,8 @@ namespace TrickHUD
                 trickStartY + i * TRICK_LINE_GAP,
                 viewportWidth,
                 viewportHeight,
-                0.30f,
-                0.65f,
+                TRICK_SCALE_X,
+                TRICK_SCALE_Y,
                 { 255, 255, 255, 255 },
                 false
             );

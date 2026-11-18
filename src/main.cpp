@@ -1,3 +1,4 @@
+
 #include <Windows.h>
 #include <Xinput.h>
 #include <d3d9.h>
@@ -143,8 +144,7 @@ namespace TrickHUD
     std::atomic<float> OriginalLineProgress{ 0.0f };
     std::atomic<ULONGLONG> OriginalLineLastSeen{ 0 };
 
-    // Keep the last valid bar capture slightly longer.
-    constexpr ULONGLONG ORIGINAL_BAR_TIMEOUT_MS = 300;
+    constexpr ULONGLONG ORIGINAL_BAR_TIMEOUT_MS = 500;
 
     constexpr float ORIGINAL_BAR_REFERENCE_HEIGHT = 448.0f;
     constexpr float ORIGINAL_BAR_HALF_WIDTH = 70.0f;
@@ -154,8 +154,6 @@ namespace TrickHUD
     constexpr float ORIGINAL_BAR_POSITION_TOLERANCE = 6.0f;
     constexpr float ORIGINAL_BAR_SIZE_TOLERANCE = 6.0f;
 
-    // Accept small RGB variations while retaining the original
-    // green color range and alpha requirement.
     bool IsOriginalBarColor(DWORD color)
     {
         unsigned char bytes[4]{};
@@ -170,20 +168,10 @@ namespace TrickHUD
         };
 
         const bool rgba =
-            isGreen(
-                bytes[0],
-                bytes[1],
-                bytes[2],
-                bytes[3]
-            );
+            isGreen(bytes[0], bytes[1], bytes[2], bytes[3]);
 
         const bool bgra =
-            isGreen(
-                bytes[2],
-                bytes[1],
-                bytes[0],
-                bytes[3]
-            );
+            isGreen(bytes[2], bytes[1], bytes[0], bytes[3]);
 
         return rgba || bgra;
     }
@@ -247,6 +235,14 @@ namespace TrickHUD
 
         const float expectedHeight =
             ORIGINAL_BAR_HEIGHT * scale;
+
+        const float positionTolerance =
+            (std::max)(ORIGINAL_BAR_POSITION_TOLERANCE,
+                ORIGINAL_BAR_POSITION_TOLERANCE * scale);
+
+        const float sizeTolerance =
+            (std::max)(ORIGINAL_BAR_SIZE_TOLERANCE,
+                ORIGINAL_BAR_SIZE_TOLERANCE * scale);
 
         const unsigned char* bytes =
             static_cast<const unsigned char*>(data);
@@ -317,23 +313,37 @@ namespace TrickHUD
         if (width <= 0.0f || height <= 0.0f)
             return false;
 
-        if (std::fabs(minX - expectedLeft) >
-            ORIGINAL_BAR_POSITION_TOLERANCE)
+        const float expectedRight =
+            expectedLeft + expectedFullWidth;
+
+        const float expectedCenter =
+            expectedLeft + expectedFullWidth * 0.5f;
+
+        const float actualCenter =
+            (minX + maxX) * 0.5f;
+
+        const bool leftAnchored =
+            std::fabs(minX - expectedLeft) <= positionTolerance;
+
+        const bool rightAnchored =
+            std::fabs(maxX - expectedRight) <= positionTolerance;
+
+        const bool centerAnchored =
+            std::fabs(actualCenter - expectedCenter) <= positionTolerance;
+
+        if (!leftAnchored && !rightAnchored && !centerAnchored)
             return false;
 
-        if (std::fabs(minY - expectedY) >
-            ORIGINAL_BAR_POSITION_TOLERANCE)
+        if (std::fabs(minY - expectedY) > positionTolerance)
             return false;
 
-        if (std::fabs(height - expectedHeight) >
-            ORIGINAL_BAR_SIZE_TOLERANCE)
+        if (std::fabs(height - expectedHeight) > sizeTolerance)
             return false;
 
-        if (width > expectedFullWidth +
-            ORIGINAL_BAR_SIZE_TOLERANCE)
+        if (width > expectedFullWidth + sizeTolerance)
             return false;
 
-        float progress = (std::clamp)(
+        const float progress = (std::clamp)(
             width / expectedFullWidth,
             0.0f,
             1.0f
@@ -562,10 +572,7 @@ namespace TrickHUD
     char CapturedComboPoints[CAPTURED_TEXT_SIZE]{};
     char CapturedMultiplier[32]{};
 
-    // Timestamp of the last valid multiplier capture.
     ULONGLONG CapturedMultiplierLastSeen = 0;
-
-    // Remove the multiplier when the original HUD stops updating it.
     constexpr ULONGLONG MULTIPLIER_TIMEOUT_MS = 1500;
 
     std::array<std::array<char, CAPTURED_TEXT_SIZE>,
@@ -578,7 +585,7 @@ namespace TrickHUD
     ULONGLONG TrickQualityTime = 0;
 
     constexpr ULONGLONG TRICK_POPUP_DURATION_MS = 1200;
-    constexpr ULONGLONG TRICK_QUALITY_DURATION_MS = 1200;
+    constexpr ULONGLONG TRICK_QUALITY_DURATION_MS = 2000;
 
     bool IsNear(float value, float target, float tolerance)
     {
@@ -694,9 +701,6 @@ namespace TrickHUD
         );
     }
 
-    // Captures the multiplier exactly as it appears in the original
-    // SanAnSkateas HUD text. It does not change the original x/X,
-    // decimal separator, or numeric representation.
     void CaptureComboText(const char* text)
     {
         if (!text || !*text)
@@ -751,12 +755,9 @@ namespace TrickHUD
             if (!foundDigit)
                 continue;
 
-            // A decimal separator must have a digit after it.
             if (foundDecimal && !decimalHasFollowingDigit)
                 continue;
 
-            // The multiplier must end at the end of the captured
-            // string or be followed only by whitespace.
             size_t trailingPosition = numberEnd;
 
             while (trailingPosition < textLength &&
@@ -771,8 +772,6 @@ namespace TrickHUD
 
             multiplierPosition = &buffer[i];
 
-            // If the original text contains "1x5", include the
-            // digit before x. If it contains "x1.5", start at x.
             if (i > 0 &&
                 buffer[i - 1] >= '0' &&
                 buffer[i - 1] <= '9')
@@ -817,12 +816,8 @@ namespace TrickHUD
             );
 
             CapturedMultiplier[copyLength] = '\0';
-
-            // Record when the multiplier was last received.
             CapturedMultiplierLastSeen = GetTickCount64();
 
-            // Remove the multiplier from the combo-points text,
-            // without modifying the captured original multiplier.
             *multiplierPosition = '\0';
         }
 
@@ -847,13 +842,25 @@ namespace TrickHUD
         if (!quality || !*quality)
             return;
 
+        const ULONGLONG now = GetTickCount64();
+
+        // Keep BAIL visible instead of allowing another quality
+        // capture to overwrite it immediately.
+        if (_stricmp(CapturedTrickQuality, "BAIL") == 0 &&
+            _stricmp(quality, "BAIL") != 0 &&
+            TrickQualityTime != 0 &&
+            now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
+        {
+            return;
+        }
+
         CopyCapturedText(
             CapturedTrickQuality,
             sizeof(CapturedTrickQuality),
             quality
         );
 
-        TrickQualityTime = GetTickCount64();
+        TrickQualityTime = now;
     }
 
     void CaptureSanAnSkateasText(
@@ -868,6 +875,19 @@ namespace TrickHUD
         float referenceY = 0.0f;
 
         GetReferenceCoordinates(x, y, referenceX, referenceY);
+
+        // Detect BAIL independently of the exact original text
+        // position. The original HUD may place it differently
+        // depending on the failed trick animation.
+        if (_stricmp(text, "BAIL") == 0 &&
+            referenceX >= 800.0f &&
+            referenceX <= 1120.0f &&
+            referenceY >= 650.0f &&
+            referenceY <= 1000.0f)
+        {
+            CaptureQuality("BAIL");
+            return;
+        }
 
         if (IsNear(referenceX, 1847.679f, 12.0f))
         {
@@ -888,14 +908,6 @@ namespace TrickHUD
 
                 return;
             }
-        }
-
-        if (IsNear(referenceX, 960.0f, 35.0f) &&
-            IsNear(referenceY, 858.214f, 18.0f) &&
-            _stricmp(text, "BAIL") == 0)
-        {
-            CaptureQuality("BAIL");
-            return;
         }
 
         if (IsNear(referenceX, 960.0f, 12.0f) &&
@@ -1061,10 +1073,6 @@ namespace TrickHUD
             return false;
         }
 
-        const size_t pixelCount =
-            static_cast<size_t>(width) *
-            static_cast<size_t>(height);
-
         unsigned long long cornerLuminance = 0;
 
         const int cornerX[4] =
@@ -1213,7 +1221,6 @@ namespace TrickHUD
             TextureDevice = nullptr;
         }
 
-        // Do not retry a failed load every frame.
         if (RingTextureLoadAttempted)
             return false;
 
@@ -1464,7 +1471,6 @@ namespace TrickHUD
 
         ConfigureTextureRendering(device);
 
-        // Background uses the original radardisc.png.
         DrawRingQuad(
             device,
             x,
@@ -1473,7 +1479,6 @@ namespace TrickHUD
             D3DCOLOR_ARGB(210, 18, 82, 34)
         );
 
-        // Progress uses the same radardisc.png.
         if (progress > 0.0f)
         {
             DrawProgressWedge(
@@ -1488,7 +1493,6 @@ namespace TrickHUD
 
         device->SetTexture(0, nullptr);
 
-        // Restore diffuse-only rendering for the ripple.
         device->SetTextureStageState(
             0, D3DTSS_COLOROP, D3DTOP_SELECTARG1
         );
@@ -1606,9 +1610,6 @@ namespace TrickHUD
 
         const ULONGLONG now = GetTickCount64();
 
-        // Expire the multiplier if the original HUD has stopped
-        // sending multiplier text. This prevents a previous combo
-        // multiplier from remaining visible indefinitely.
         if (CapturedMultiplier[0] != '\0' &&
             CapturedMultiplierLastSeen != 0 &&
             now - CapturedMultiplierLastSeen > MULTIPLIER_TIMEOUT_MS)
@@ -1629,6 +1630,11 @@ namespace TrickHUD
 
         const float ringCenterX = ringX + RING_SIZE * 0.5f;
         const float ringCenterY = ringY + RING_SIZE * 0.5f;
+
+        // Scale vertical offsets to the current viewport height.
+        const float hudScaleY = viewportHeight / 1080.0f;
+
+        const float ringBottomY = ringY + RING_SIZE;
 
         if (CapturedMultiplier[0] != '\0')
         {
@@ -1730,7 +1736,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickPopup,
                 ringCenterX,
-                ringY + RING_SIZE + 12.0f,
+                ringBottomY + 12.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.72f,
@@ -1747,7 +1753,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickQuality,
                 ringCenterX,
-                ringY + RING_SIZE + 45.0f,
+                ringBottomY + 15.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.57f,
@@ -1762,7 +1768,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedComboPoints,
                 ringCenterX,
-                ringY + RING_SIZE + 78.0f,
+                ringBottomY + 40.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.84f,
@@ -1933,6 +1939,9 @@ namespace TrickHUD
     bool PreviousJState = false;
     bool InputWasForeground = false;
 
+    ULONGLONG LastKeyboardToggleTime = 0;
+
+    constexpr ULONGLONG KEYBOARD_TOGGLE_DEBOUNCE_MS = 300;
     constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
 
     struct ControllerInputState
@@ -2032,13 +2041,26 @@ namespace TrickHUD
 
     bool PollKeyboardToggle()
     {
-        bool held =
+        const bool held =
             (GetAsyncKeyState('J') & 0x8000) != 0;
 
-        bool pressed = held && !PreviousJState;
+        const bool pressed = held && !PreviousJState;
         PreviousJState = held;
 
-        return pressed;
+        if (!pressed)
+            return false;
+
+        const ULONGLONG now = GetTickCount64();
+
+        if (LastKeyboardToggleTime != 0 &&
+            now - LastKeyboardToggleTime <
+            KEYBOARD_TOGGLE_DEBOUNCE_MS)
+        {
+            return false;
+        }
+
+        LastKeyboardToggleTime = now;
+        return true;
     }
 
     bool PollControllerToggle()
@@ -2123,6 +2145,7 @@ namespace TrickHUD
     void ResetInputStates()
     {
         PreviousJState = false;
+        LastKeyboardToggleTime = 0;
         ControllerStates = {};
     }
 
@@ -2169,7 +2192,6 @@ namespace TrickHUD
 
         if (!InputWasForeground)
         {
-            // Synchronize physical states after focus regain.
             SynchronizeInputStates();
             InputWasForeground = true;
             return;
@@ -2551,13 +2573,6 @@ namespace TrickHUD
             OutputDebugStringW(
                 L"[SanAnSkateasTrickHUD] D3D9 hook installation failed.\n"
             );
-
-            // Use the actual D3D9 vtable address, not the trampoline.
-            if (drawPrimitiveInstalled)
-            {
-                // The dummy device has already been released.
-                // MinHook is cleaned up together with the other hooks.
-            }
 
             MH_DisableHook(
                 reinterpret_cast<void*>(

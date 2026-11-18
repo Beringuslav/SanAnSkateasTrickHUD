@@ -1,11 +1,10 @@
-
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
-
 #include <Windows.h>
 #include <Xinput.h>
 #include <d3d9.h>
 #include <MinHook.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 
 #include <array>
 #include <atomic>
@@ -16,7 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
-#include <cstdlib>
+#include <string>
 
 #pragma comment(lib, "d3d9.lib")
 
@@ -39,7 +38,6 @@ namespace TrickHUD
     DrawFontsFunction OriginalDrawFonts = nullptr;
     ProcessCurrentStringFunction OriginalProcessCurrentString = nullptr;
 
-    // GTA SA 1.0 US addresses.
     constexpr DWORD ADDRESS_CFONT_SET_SCALE = 0x719380;
     constexpr DWORD ADDRESS_CFONT_SET_COLOR = 0x719430;
     constexpr DWORD ADDRESS_CFONT_SET_STYLE = 0x719490;
@@ -75,9 +73,7 @@ namespace TrickHUD
     using GetStringWidthFunction = float(__cdecl*)(const char*, bool, bool);
     using PrintStringFunction = void(__cdecl*)(float, float, const char*);
 
-    constexpr unsigned char FONT_ALIGN_CENTER = 0;
     constexpr unsigned char FONT_ALIGN_LEFT = 1;
-    constexpr unsigned char FONT_ALIGN_RIGHT = 2;
     constexpr short FONT_GOTHIC = 0;
 
     SetScaleFunction CFontSetScale =
@@ -108,19 +104,32 @@ namespace TrickHUD
         reinterpret_cast<PrintStringFunction>(ADDRESS_CFONT_PRINT_STRING);
 
     // --------------------------------------------------------
-    // Skate session state
+    // Colors
     // --------------------------------------------------------
 
-    // Deklaracja znajduje się przed wszystkimi funkcjami,
-    // które korzystają z tej zmiennej.
+    constexpr CRGBA COLOR_GROVE = { 64, 196, 84, 255 };
+    constexpr CRGBA COLOR_BAIL = { 214, 64, 52, 255 };
+    constexpr CRGBA COLOR_WHITE = { 255, 255, 255, 255 };
+
+    constexpr D3DCOLOR D3D_COLOR_GROVE =
+        D3DCOLOR_ARGB(255, 64, 196, 84);
+
+    constexpr D3DCOLOR D3D_COLOR_GROVE_DARK =
+        D3DCOLOR_ARGB(255, 18, 82, 34);
+
+    constexpr D3DCOLOR D3D_COLOR_BAIL =
+        D3DCOLOR_ARGB(255, 214, 64, 52);
+
+    constexpr D3DCOLOR D3D_COLOR_NEON =
+        D3DCOLOR_ARGB(170, 110, 255, 135);
+
+    // --------------------------------------------------------
+    // Session state
+    // --------------------------------------------------------
+
     bool SkateSessionVisible = false;
-
-    // Zapobiega przechwytywaniu własnego renderowania HUD-u.
     thread_local bool DrawingOwnHUD = false;
-
-    // --------------------------------------------------------
-    // Viewport
-    // --------------------------------------------------------
+    thread_local bool WritingOwnText = false;
 
     D3DVIEWPORT9 LastViewport{};
     bool HasLastViewport = false;
@@ -145,11 +154,8 @@ namespace TrickHUD
     bool IsOriginalBarColor(DWORD color)
     {
         unsigned char bytes[4]{};
-
         memcpy(bytes, &color, sizeof(bytes));
 
-        // CRGBA(64, 196, 84, 255) - możliwe układy pamięci
-        // zależne od sposobu pakowania koloru przez renderer.
         const bool rgba =
             bytes[0] == 64 &&
             bytes[1] == 196 &&
@@ -185,29 +191,17 @@ namespace TrickHUD
             return false;
         }
 
-        if (primitiveCount == 0 || stride < 20 || stride > 128)
+        if (primitiveCount != 2 || stride < 20 || stride > 128)
             return false;
 
         UINT vertexCount = 0;
 
         if (primitiveType == D3DPT_TRIANGLELIST)
-        {
-            if (primitiveCount != 2)
-                return false;
-
             vertexCount = 6;
-        }
         else if (primitiveType == D3DPT_TRIANGLESTRIP)
-        {
-            if (primitiveCount != 2)
-                return false;
-
             vertexCount = 4;
-        }
         else
-        {
             return false;
-        }
 
         const float viewportHeight =
             static_cast<float>(LastViewport.Height);
@@ -240,14 +234,6 @@ namespace TrickHUD
         const unsigned char* bytes =
             static_cast<const unsigned char*>(data);
 
-        float minX = 100000.0f;
-        float minY = 100000.0f;
-        float maxX = -100000.0f;
-        float maxY = -100000.0f;
-
-        // Wierzchołki prostokąta powinny mieć wspólny kolor.
-        // Szukamy pola koloru bez zakładania jednego konkretnego
-        // offsetu w strukturze wierzchołka RenderWare.
         bool matchingColorFound = false;
 
         for (UINT colorOffset = 12;
@@ -283,15 +269,18 @@ namespace TrickHUD
         if (!matchingColorFound)
             return false;
 
-        // Pozycja ekranowa: pierwsze dwa pola float.
+        float minX = 100000.0f;
+        float minY = 100000.0f;
+        float maxX = -100000.0f;
+        float maxY = -100000.0f;
+
         for (UINT i = 0; i < vertexCount; ++i)
         {
             float x = 0.0f;
             float y = 0.0f;
 
             memcpy(&x, bytes + i * stride, sizeof(float));
-            memcpy(&y, bytes + i * stride + sizeof(float),
-                sizeof(float));
+            memcpy(&y, bytes + i * stride + sizeof(float), sizeof(float));
 
             if (!IsFiniteCoordinate(x) ||
                 !IsFiniteCoordinate(y))
@@ -313,44 +302,28 @@ namespace TrickHUD
 
         if (std::fabs(minX - expectedLeft) >
             ORIGINAL_BAR_POSITION_TOLERANCE)
-        {
             return false;
-        }
 
         if (std::fabs(minY - expectedY) >
             ORIGINAL_BAR_POSITION_TOLERANCE)
-        {
             return false;
-        }
 
         if (std::fabs(height - expectedHeight) >
             ORIGINAL_BAR_SIZE_TOLERANCE)
-        {
             return false;
-        }
 
         if (width > expectedFullWidth +
             ORIGINAL_BAR_SIZE_TOLERANCE)
-        {
-            return false;
-        }
-
-        if (width > expectedFullWidth)
             return false;
 
-        float progress = width / expectedFullWidth;
-
-        progress = (std::clamp)(progress, 0.0f, 1.0f);
-
-        OriginalLineProgress.store(
-            progress,
-            std::memory_order_relaxed
+        float progress = (std::clamp)(
+            width / expectedFullWidth,
+            0.0f,
+            1.0f
         );
 
-        OriginalLineLastSeen.store(
-            GetTickCount64(),
-            std::memory_order_relaxed
-        );
+        OriginalLineProgress.store(progress, std::memory_order_relaxed);
+        OriginalLineLastSeen.store(GetTickCount64(), std::memory_order_relaxed);
 
         return true;
     }
@@ -363,15 +336,9 @@ namespace TrickHUD
         if (lastSeen == 0)
             return 0.0f;
 
-        const ULONGLONG now = GetTickCount64();
-
-        if (now - lastSeen > ORIGINAL_BAR_TIMEOUT_MS)
+        if (GetTickCount64() - lastSeen > ORIGINAL_BAR_TIMEOUT_MS)
         {
-            OriginalLineProgress.store(
-                0.0f,
-                std::memory_order_relaxed
-            );
-
+            OriginalLineProgress.store(0.0f, std::memory_order_relaxed);
             return 0.0f;
         }
 
@@ -384,15 +351,8 @@ namespace TrickHUD
 
     void ResetOriginalLineProgress()
     {
-        OriginalLineProgress.store(
-            0.0f,
-            std::memory_order_relaxed
-        );
-
-        OriginalLineLastSeen.store(
-            0,
-            std::memory_order_relaxed
-        );
+        OriginalLineProgress.store(0.0f, std::memory_order_relaxed);
+        OriginalLineLastSeen.store(0, std::memory_order_relaxed);
     }
 
     // --------------------------------------------------------
@@ -435,9 +395,7 @@ namespace TrickHUD
 
         if (wcscat_s(path, MAX_PATH,
             L"SanAnSkateasTrickHUD_debug.log") != 0)
-        {
             return;
-        }
 
         if (_wfopen_s(&DebugLogFile, path, L"w") != 0)
             DebugLogFile = nullptr;
@@ -448,11 +406,8 @@ namespace TrickHUD
                 DebugLogFile,
                 "SanAnSkateasTrickHUD - ProcessCurrentString diagnostics\n"
                 "Target: GTA San Andreas 1.0 US\n"
-                "Hook address: 0x%08X\n"
-                "Logging starts when SkateSessionVisible becomes ON.\n"
-                "Maximum unique entries per session: %ld\n\n",
-                ADDRESS_CFONT_PROCESS_CURRENT_STRING,
-                DEBUG_MAX_UNIQUE_CALLS
+                "Hook address: 0x%08X\n\n",
+                ADDRESS_CFONT_PROCESS_CURRENT_STRING
             );
 
             fflush(DebugLogFile);
@@ -466,16 +421,10 @@ namespace TrickHUD
         float y,
         const char* text)
     {
-        if (entry.print != print ||
-            entry.x != x ||
-            entry.y != y)
-        {
+        if (entry.print != print || entry.x != x || entry.y != y)
             return false;
-        }
 
-        const char* safeText = text ? text : "<null>";
-
-        return strcmp(entry.text, safeText) == 0;
+        return strcmp(entry.text, text ? text : "<null>") == 0;
     }
 
     void BeginDebugSession()
@@ -483,16 +432,12 @@ namespace TrickHUD
         DebugEntries.clear();
         DebugUniqueCallCount = 0;
         DebugSessionActive = true;
-
         ResetOriginalLineProgress();
 
         if (DebugLogFile)
         {
-            fprintf(
-                DebugLogFile,
-                "\n========== SKATE SESSION ON ==========\n"
-            );
-
+            fprintf(DebugLogFile,
+                "\n========== SKATE SESSION ON ==========\n");
             fflush(DebugLogFile);
         }
     }
@@ -504,10 +449,8 @@ namespace TrickHUD
 
         if (DebugLogFile)
         {
-            fprintf(
-                DebugLogFile,
-                "\n---------- REPEATED CALL SUMMARY ----------\n"
-            );
+            fprintf(DebugLogFile,
+                "\n---------- REPEATED CALL SUMMARY ----------\n");
 
             for (const DebugEntry& entry : DebugEntries)
             {
@@ -540,7 +483,10 @@ namespace TrickHUD
     }
 
     void LogProcessCurrentString(
-        bool print, float x, float y, const char* text)
+        bool print,
+        float x,
+        float y,
+        const char* text)
     {
         if (!DebugSessionActive || !DebugLogFile)
             return;
@@ -560,7 +506,6 @@ namespace TrickHUD
             return;
 
         DebugEntry entry{};
-
         entry.print = print;
         entry.x = x;
         entry.y = y;
@@ -573,7 +518,6 @@ namespace TrickHUD
         );
 
         entry.repetitions = 1;
-
         DebugEntries.push_back(entry);
         ++DebugUniqueCallCount;
 
@@ -613,8 +557,6 @@ namespace TrickHUD
     constexpr ULONGLONG TRICK_POPUP_DURATION_MS = 1200;
     constexpr ULONGLONG TRICK_QUALITY_DURATION_MS = 1200;
 
-    thread_local bool WritingOwnText = false;
-
     bool IsNear(float value, float target, float tolerance)
     {
         return std::fabs(value - target) <= tolerance;
@@ -645,14 +587,10 @@ namespace TrickHUD
         referenceX = x;
         referenceY = y;
 
-        if (!HasLastViewport)
-            return;
-
-        if (LastViewport.Width == 0 ||
+        if (!HasLastViewport ||
+            LastViewport.Width == 0 ||
             LastViewport.Height == 0)
-        {
             return;
-        }
 
         referenceX =
             x * 1920.0f / static_cast<float>(LastViewport.Width);
@@ -687,10 +625,7 @@ namespace TrickHUD
 
     bool IsPointsPopup(const char* text)
     {
-        if (!text || text[0] != '+')
-            return false;
-
-        return IsNumericText(text + 1);
+        return text && text[0] == '+' && IsNumericText(text + 1);
     }
 
     void ResetCapturedHudText()
@@ -698,7 +633,6 @@ namespace TrickHUD
         CapturedTotalScore[0] = '\0';
         CapturedComboPoints[0] = '\0';
         CapturedMultiplier[0] = '\0';
-
         CapturedTrickPopup[0] = '\0';
         CapturedTrickQuality[0] = '\0';
 
@@ -716,9 +650,7 @@ namespace TrickHUD
 
         if (CapturedTricks[0][0] != '\0' &&
             strcmp(CapturedTricks[0].data(), text) == 0)
-        {
             return;
-        }
 
         for (size_t i = TRICK_HISTORY_COUNT - 1; i > 0; --i)
         {
@@ -742,7 +674,6 @@ namespace TrickHUD
             return;
 
         char buffer[CAPTURED_TEXT_SIZE]{};
-
         CopyCapturedText(buffer, sizeof(buffer), text);
 
         char* multiplierPosition = nullptr;
@@ -761,25 +692,16 @@ namespace TrickHUD
 
         if (multiplierPosition)
         {
-            while (multiplierPosition > buffer &&
-                (multiplierPosition[-1] == ' ' ||
-                    multiplierPosition[-1] == '\t'))
-            {
-                --multiplierPosition;
-            }
-
             char* multiplierText = multiplierPosition;
 
-            while (*multiplierText == ' ' ||
-                *multiplierText == '\t')
-            {
-                ++multiplierText;
-            }
+            while (multiplierText > buffer &&
+                (multiplierText[-1] == ' ' ||
+                    multiplierText[-1] == '\t'))
+                --multiplierText;
 
             char normalizedMultiplier[32]{};
 
-            if (*multiplierText == 'x' ||
-                *multiplierText == 'X')
+            if (*multiplierText == 'x' || *multiplierText == 'X')
             {
                 sprintf_s(
                     normalizedMultiplier,
@@ -795,7 +717,7 @@ namespace TrickHUD
                 );
             }
 
-            *multiplierPosition = '\0';
+            *multiplierText = '\0';
         }
 
         size_t length = strlen(buffer);
@@ -803,15 +725,27 @@ namespace TrickHUD
         while (length > 0 &&
             (buffer[length - 1] == ' ' ||
                 buffer[length - 1] == '\t'))
-        {
             buffer[--length] = '\0';
-        }
 
         CopyCapturedText(
             CapturedComboPoints,
             sizeof(CapturedComboPoints),
             buffer
         );
+    }
+
+    void CaptureQuality(const char* quality)
+    {
+        if (!quality || !*quality)
+            return;
+
+        CopyCapturedText(
+            CapturedTrickQuality,
+            sizeof(CapturedTrickQuality),
+            quality
+        );
+
+        TrickQualityTime = GetTickCount64();
     }
 
     void CaptureSanAnSkateasText(
@@ -825,18 +759,13 @@ namespace TrickHUD
         float referenceX = 0.0f;
         float referenceY = 0.0f;
 
-        GetReferenceCoordinates(
-            x, y, referenceX, referenceY
-        );
+        GetReferenceCoordinates(x, y, referenceX, referenceY);
 
-        // Total score.
         if (IsNear(referenceX, 1847.679f, 12.0f))
         {
-            if (IsNear(referenceY, 231.429f, 10.0f))
-            {
-                if (_stricmp(text, "SCORE") == 0)
-                    return;
-            }
+            if (IsNear(referenceY, 231.429f, 10.0f) &&
+                _stricmp(text, "SCORE") == 0)
+                return;
 
             if (IsNear(referenceY, 258.911f, 10.0f))
             {
@@ -853,7 +782,14 @@ namespace TrickHUD
             }
         }
 
-        // Trick feed.
+        if (IsNear(referenceX, 960.0f, 35.0f) &&
+            IsNear(referenceY, 858.214f, 18.0f) &&
+            _stricmp(text, "BAIL") == 0)
+        {
+            CaptureQuality("BAIL");
+            return;
+        }
+
         if (IsNear(referenceX, 960.0f, 12.0f) &&
             IsNear(referenceY, 858.214f, 12.0f))
         {
@@ -861,7 +797,6 @@ namespace TrickHUD
             return;
         }
 
-        // Combo points and multiplier.
         if (IsNear(referenceX, 960.0f, 12.0f) &&
             IsNear(referenceY, 906.429f, 12.0f))
         {
@@ -869,7 +804,6 @@ namespace TrickHUD
             return;
         }
 
-        // Trick points popup.
         if (IsNear(referenceX, 960.0f, 35.0f) &&
             referenceY >= 550.0f &&
             referenceY <= 900.0f &&
@@ -885,20 +819,27 @@ namespace TrickHUD
             return;
         }
 
-        // Trick quality.
-        if (IsNear(referenceX, 1021.0f, 24.0f) &&
+        if (IsNear(referenceX, 1021.0f, 35.0f) &&
             referenceY >= 550.0f &&
-            referenceY <= 900.0f &&
-            _stricmp(text, "Clean") == 0)
+            referenceY <= 900.0f)
         {
-            CopyCapturedText(
-                CapturedTrickQuality,
-                sizeof(CapturedTrickQuality),
-                text
-            );
+            if (_stricmp(text, "Clean") == 0)
+            {
+                CaptureQuality("Clean");
+                return;
+            }
 
-            TrickQualityTime = GetTickCount64();
-            return;
+            if (_stricmp(text, "Okay") == 0)
+            {
+                CaptureQuality("Okay");
+                return;
+            }
+
+            if (_stricmp(text, "Sketchy") == 0)
+            {
+                CaptureQuality("Sketchy");
+                return;
+            }
         }
     }
 
@@ -910,399 +851,151 @@ namespace TrickHUD
     constexpr float RING_MARGIN_RIGHT = 28.0f;
     constexpr float RING_MARGIN_BOTTOM = 65.0f;
 
-    constexpr int RING_SEGMENTS = 128;
+    constexpr float TRICK_LINE_GAP = 29.0f;
+    constexpr float TRICK_LIST_GAP = 18.0f;
 
-    constexpr D3DCOLOR COLOR_RING_FILL =
-        D3DCOLOR_ARGB(255, 53, 173, 77);
-
-    constexpr D3DCOLOR COLOR_RING_EMPTY =
-        D3DCOLOR_ARGB(150, 13, 47, 25);
+    constexpr float TRICK_SCALE_X = 0.54f;
+    constexpr float TRICK_SCALE_Y = 1.125f;
 
     // --------------------------------------------------------
-    // Skate session input detection
-    // --------------------------------------------------------
-
-    using XInputGetStateFunction =
-        DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
-
-    HMODULE XInputModule = nullptr;
-    XInputGetStateFunction XInputGetStateProc = nullptr;
-
-    bool PreviousJState = false;
-    bool InputWasForeground = false;
-
-    constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
-
-    struct ControllerInputState
-    {
-        bool leftStickHeld = false;
-        bool rightStickHeld = false;
-        ULONGLONG leftStickPressedAt = 0;
-        ULONGLONG rightStickPressedAt = 0;
-    };
-
-    std::array<ControllerInputState, 4> ControllerStates{};
-
-    bool IsGameForeground()
-    {
-        HWND foreground = GetForegroundWindow();
-
-        if (!foreground)
-            return false;
-
-        DWORD processId = 0;
-
-        GetWindowThreadProcessId(foreground, &processId);
-
-        return processId == GetCurrentProcessId();
-    }
-
-    void InitializeXInput()
-    {
-        if (XInputGetStateProc)
-            return;
-
-        const wchar_t* dllNames[] =
-        {
-            L"xinput1_4.dll",
-            L"xinput1_3.dll",
-            L"xinput9_1_0.dll"
-        };
-
-        for (const wchar_t* dllName : dllNames)
-        {
-            HMODULE module = LoadLibraryW(dllName);
-
-            if (!module)
-                continue;
-
-            auto getState =
-                reinterpret_cast<XInputGetStateFunction>(
-                    GetProcAddress(module, "XInputGetState")
-                );
-
-            if (getState)
-            {
-                XInputModule = module;
-                XInputGetStateProc = getState;
-
-                OutputDebugStringW(
-                    L"[SanAnSkateasTrickHUD] XInput initialized.\n"
-                );
-
-                return;
-            }
-
-            FreeLibrary(module);
-        }
-
-        OutputDebugStringW(
-            L"[SanAnSkateasTrickHUD] XInput unavailable.\n"
-        );
-    }
-
-    void SynchronizeInputStates()
-    {
-        PreviousJState =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
-        for (DWORD i = 0; i < ControllerStates.size(); ++i)
-        {
-            ControllerInputState& controller = ControllerStates[i];
-
-            controller = {};
-
-            if (!XInputGetStateProc)
-                continue;
-
-            XINPUT_STATE state{};
-
-            if (XInputGetStateProc(i, &state) != ERROR_SUCCESS)
-                continue;
-
-            WORD buttons = state.Gamepad.wButtons;
-
-            controller.leftStickHeld =
-                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
-
-            controller.rightStickHeld =
-                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
-        }
-    }
-
-    bool PollKeyboardToggle()
-    {
-        bool held =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
-        bool pressed = held && !PreviousJState;
-
-        PreviousJState = held;
-
-        return pressed;
-    }
-
-    bool PollControllerToggle()
-    {
-        if (!XInputGetStateProc)
-            return false;
-
-        ULONGLONG now = GetTickCount64();
-
-        for (DWORD i = 0; i < ControllerStates.size(); ++i)
-        {
-            XINPUT_STATE state{};
-
-            DWORD result = XInputGetStateProc(i, &state);
-
-            ControllerInputState& controller =
-                ControllerStates[i];
-
-            if (result != ERROR_SUCCESS)
-            {
-                controller = {};
-                continue;
-            }
-
-            WORD buttons = state.Gamepad.wButtons;
-
-            bool leftHeld =
-                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
-
-            bool rightHeld =
-                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
-
-            bool leftPressed =
-                leftHeld && !controller.leftStickHeld;
-
-            bool rightPressed =
-                rightHeld && !controller.rightStickHeld;
-
-            controller.leftStickHeld = leftHeld;
-            controller.rightStickHeld = rightHeld;
-
-            if (leftPressed)
-            {
-                controller.leftStickPressedAt = now;
-
-                if (controller.rightStickPressedAt != 0 &&
-                    now - controller.rightStickPressedAt <=
-                    STICK_COMBO_WINDOW_MS)
-                {
-                    controller.leftStickPressedAt = 0;
-                    controller.rightStickPressedAt = 0;
-
-                    return true;
-                }
-            }
-
-            if (rightPressed)
-            {
-                controller.rightStickPressedAt = now;
-
-                if (controller.leftStickPressedAt != 0 &&
-                    now - controller.leftStickPressedAt <=
-                    STICK_COMBO_WINDOW_MS)
-                {
-                    controller.leftStickPressedAt = 0;
-                    controller.rightStickPressedAt = 0;
-
-                    return true;
-                }
-            }
-
-            if (controller.leftStickPressedAt != 0 &&
-                now - controller.leftStickPressedAt >
-                STICK_COMBO_WINDOW_MS)
-            {
-                controller.leftStickPressedAt = 0;
-            }
-
-            if (controller.rightStickPressedAt != 0 &&
-                now - controller.rightStickPressedAt >
-                STICK_COMBO_WINDOW_MS)
-            {
-                controller.rightStickPressedAt = 0;
-            }
-        }
-
-        return false;
-    }
-
-    void ResetInputStates()
-    {
-        PreviousJState = false;
-        ControllerStates = {};
-    }
-
-    void ToggleSkateSession()
-    {
-        SkateSessionVisible = !SkateSessionVisible;
-
-        if (SkateSessionVisible)
-        {
-            ResetCapturedHudText();
-            BeginDebugSession();
-
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Skate session ON.\n"
-            );
-        }
-        else
-        {
-            EndDebugSession();
-
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Skate session OFF.\n"
-            );
-        }
-    }
-
-    void UpdateSkateSession()
-    {
-        bool foreground = IsGameForeground();
-
-        if (!foreground)
-        {
-            if (InputWasForeground)
-            {
-                OutputDebugStringW(
-                    L"[SanAnSkateasTrickHUD] Game focus lost; input states reset.\n"
-                );
-            }
-
-            ResetInputStates();
-            InputWasForeground = false;
-
-            return;
-        }
-
-        if (!InputWasForeground)
-        {
-            SynchronizeInputStates();
-            InputWasForeground = true;
-
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Game focus regained; input states synchronized.\n"
-            );
-
-            return;
-        }
-
-        bool keyboardToggle = PollKeyboardToggle();
-        bool controllerToggle = PollControllerToggle();
-
-        if (keyboardToggle || controllerToggle)
-            ToggleSkateSession();
-    }
-
-    // --------------------------------------------------------
-    // Texture resources
+    // Ring texture: radardisc.png
     // --------------------------------------------------------
 
     IDirect3DTexture9* RingTexture = nullptr;
     IDirect3DDevice9* TextureDevice = nullptr;
 
-    struct Vertex
+    bool RingTextureLoadAttempted = false;
+
+    std::wstring GetTexturePath()
     {
-        float x, y, z, rhw;
-        D3DCOLOR color;
-        float u, v;
-    };
+        wchar_t path[MAX_PATH]{};
 
-    bool GetTexturePath(wchar_t* output, DWORD outputSize)
-    {
-        if (!output || outputSize == 0)
-            return false;
+        DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
 
-        DWORD length =
-            GetModuleFileNameW(nullptr, output, outputSize);
+        if (length == 0 || length >= MAX_PATH)
+            return L"";
 
-        if (length == 0 || length >= outputSize)
-            return false;
+        wchar_t* slash = wcsrchr(path, L'\\');
 
-        wchar_t* lastSlash = wcsrchr(output, L'\\');
+        if (!slash)
+            return L"";
 
-        if (!lastSlash)
-            return false;
+        *(slash + 1) = L'\0';
 
-        *(lastSlash + 1) = L'\0';
+        if (wcscat_s(
+            path,
+            MAX_PATH,
+            L"SanAnSkateas\\TrickHUD\\radardisc.png") != 0)
+        {
+            return L"";
+        }
 
-        return wcscat_s(
-            output,
-            outputSize,
-            L"SanAnskateas\\TrickHUD\\radardisc.png"
-        ) == 0;
+        return path;
     }
 
-    bool CreateRingTexture(
-        IDirect3DDevice9* device,
-        const wchar_t* path)
+    void LogTextureMessage(const char* message)
     {
-        if (!device || !path)
+        OutputDebugStringA("[SanAnSkateasTrickHUD] ");
+        OutputDebugStringA(message);
+        OutputDebugStringA("\n");
+
+        if (DebugLogFile)
+        {
+            fprintf(DebugLogFile, "[Texture] %s\n", message);
+            fflush(DebugLogFile);
+        }
+    }
+
+    bool CreateRingTexture(IDirect3DDevice9* device)
+    {
+        if (!device)
             return false;
+
+        const std::wstring texturePath = GetTexturePath();
+
+        if (texturePath.empty())
+        {
+            LogTextureMessage("Could not construct radardisc.png path.");
+            return false;
+        }
 
         FILE* file = nullptr;
 
-        if (_wfopen_s(&file, path, L"rb") != 0 || !file)
+        if (_wfopen_s(&file, texturePath.c_str(), L"rb") != 0 ||
+            !file)
+        {
+            LogTextureMessage(
+                "Could not open SanAnSkateas\\TrickHUD\\radardisc.png."
+            );
             return false;
+        }
 
         int width = 0;
         int height = 0;
         int sourceChannels = 0;
 
-        unsigned char* pixels = stbi_load_from_file(
-            file, &width, &height, &sourceChannels, 4
+        unsigned char* image = stbi_load_from_file(
+            file,
+            &width,
+            &height,
+            &sourceChannels,
+            4
         );
 
         fclose(file);
 
-        if (!pixels || width <= 0 || height <= 0)
+        if (!image || width <= 0 || height <= 0)
         {
-            if (pixels)
-                stbi_image_free(pixels);
+            if (image)
+                stbi_image_free(image);
 
+            LogTextureMessage("stb_image could not decode radardisc.png.");
             return false;
         }
 
-        unsigned int cornerLuminance = 0;
-        unsigned int validCorners = 0;
+        const size_t pixelCount =
+            static_cast<size_t>(width) *
+            static_cast<size_t>(height);
 
-        const int cornerCoordinates[4][2] =
+        unsigned long long cornerLuminance = 0;
+
+        const int cornerX[4] =
         {
-            { 0, 0 },
-            { width - 1, 0 },
-            { 0, height - 1 },
-            { width - 1, height - 1 }
+            0,
+            width - 1,
+            0,
+            width - 1
+        };
+
+        const int cornerY[4] =
+        {
+            0,
+            0,
+            height - 1,
+            height - 1
         };
 
         for (int i = 0; i < 4; ++i)
         {
-            int x = cornerCoordinates[i][0];
-            int y = cornerCoordinates[i][1];
+            const size_t offset =
+                (static_cast<size_t>(cornerY[i]) * width +
+                    cornerX[i]) * 4;
 
-            const unsigned char* pixel =
-                pixels + (y * width + x) * 4;
+            const unsigned char r = image[offset + 0];
+            const unsigned char g = image[offset + 1];
+            const unsigned char b = image[offset + 2];
 
-            if (pixel[3] == 0)
-                continue;
-
-            unsigned int luminance =
-                (pixel[0] * 299u +
-                    pixel[1] * 587u +
-                    pixel[2] * 114u) / 1000u;
-
-            cornerLuminance += luminance;
-            ++validCorners;
+            cornerLuminance +=
+                (static_cast<unsigned int>(r) +
+                    static_cast<unsigned int>(g) +
+                    static_cast<unsigned int>(b)) / 3;
         }
 
-        bool invertMask = false;
+        const unsigned int averageCornerLuminance =
+            static_cast<unsigned int>(cornerLuminance / 4);
 
-        if (validCorners > 0)
-        {
-            invertMask =
-                (cornerLuminance / validCorners) > 127;
-        }
+        const bool invertMask =
+            averageCornerLuminance > 127;
 
         IDirect3DTexture9* texture = nullptr;
 
@@ -1319,7 +1012,8 @@ namespace TrickHUD
 
         if (FAILED(result) || !texture)
         {
-            stbi_image_free(pixels);
+            stbi_image_free(image);
+            LogTextureMessage("Direct3D could not create ring texture.");
             return false;
         }
 
@@ -1330,51 +1024,68 @@ namespace TrickHUD
         if (FAILED(result))
         {
             texture->Release();
-            stbi_image_free(pixels);
-
+            stbi_image_free(image);
+            LogTextureMessage("Could not lock ring texture.");
             return false;
         }
 
         for (int y = 0; y < height; ++y)
         {
-            DWORD* destination =
-                reinterpret_cast<DWORD*>(
-                    static_cast<unsigned char*>(locked.pBits)
-                    + y * locked.Pitch
-                );
+            unsigned char* destination =
+                static_cast<unsigned char*>(locked.pBits) +
+                static_cast<size_t>(y) * locked.Pitch;
 
             for (int x = 0; x < width; ++x)
             {
-                const unsigned char* source =
-                    pixels + (y * width + x) * 4;
+                const size_t sourceOffset =
+                    (static_cast<size_t>(y) * width + x) * 4;
+
+                const unsigned char r = image[sourceOffset + 0];
+                const unsigned char g = image[sourceOffset + 1];
+                const unsigned char b = image[sourceOffset + 2];
+                const unsigned char sourceAlpha = image[sourceOffset + 3];
 
                 unsigned int luminance =
-                    (source[0] * 299u +
-                        source[1] * 587u +
-                        source[2] * 114u) / 1000u;
+                    (static_cast<unsigned int>(r) +
+                        static_cast<unsigned int>(g) +
+                        static_cast<unsigned int>(b)) / 3;
 
-                unsigned int mask =
-                    invertMask ? 255u - luminance : luminance;
+                if (invertMask)
+                    luminance = 255 - luminance;
 
-                unsigned int alpha =
-                    (mask * source[3]) / 255u;
+                const unsigned int alpha =
+                    (luminance * sourceAlpha) / 255;
 
-                destination[x] = D3DCOLOR_ARGB(
-                    alpha, 255, 255, 255
-                );
+                const size_t destinationOffset =
+                    static_cast<size_t>(x) * 4;
+
+                destination[destinationOffset + 0] = 255;
+                destination[destinationOffset + 1] = 255;
+                destination[destinationOffset + 2] = 255;
+                destination[destinationOffset + 3] =
+                    static_cast<unsigned char>(alpha);
             }
         }
 
         texture->UnlockRect(0);
-        stbi_image_free(pixels);
+        stbi_image_free(image);
 
         RingTexture = texture;
-
-        if (TextureDevice)
-            TextureDevice->Release();
-
         TextureDevice = device;
-        TextureDevice->AddRef();
+        RingTextureLoadAttempted = true;
+
+        char message[256]{};
+
+        sprintf_s(
+            message,
+            sizeof(message),
+            "Loaded radardisc.png (%d x %d), inverted mask: %s.",
+            width,
+            height,
+            invertMask ? "yes" : "no"
+        );
+
+        LogTextureMessage(message);
 
         return true;
     }
@@ -1391,37 +1102,23 @@ namespace TrickHUD
         {
             RingTexture->Release();
             RingTexture = nullptr;
-        }
-
-        if (TextureDevice)
-        {
-            TextureDevice->Release();
             TextureDevice = nullptr;
         }
 
-        wchar_t path[MAX_PATH]{};
-
-        if (!GetTexturePath(path, MAX_PATH))
+        // Do not retry a failed load every frame.
+        if (RingTextureLoadAttempted)
             return false;
 
-        if (!CreateRingTexture(device, path))
-        {
-            OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] radardisc.png loading failed.\n"
-            );
+        RingTextureLoadAttempted = true;
 
-            return false;
-        }
-
-        OutputDebugStringW(
-            L"[SanAnSkateasTrickHUD] radardisc.png loaded successfully.\n"
-        );
-
-        return true;
+        return CreateRingTexture(device);
     }
 
     void ConfigureTextureRendering(IDirect3DDevice9* device)
     {
+        if (!device)
+            return;
+
         device->SetTextureStageState(
             0, D3DTSS_COLOROP, D3DTOP_MODULATE
         );
@@ -1467,6 +1164,13 @@ namespace TrickHUD
         );
     }
 
+    struct Vertex
+    {
+        float x, y, z, rhw;
+        D3DCOLOR color;
+        float u, v;
+    };
+
     void DrawRingQuad(
         IDirect3DDevice9* device,
         float x,
@@ -1474,22 +1178,21 @@ namespace TrickHUD
         float size,
         D3DCOLOR color)
     {
-        float right = x + size;
-        float bottom = y + size;
+        if (!device || !RingTexture)
+            return;
 
-        const Vertex vertices[6] =
+        const Vertex vertices[4] =
         {
-            { x, y, 0.0f, 1.0f, color, 0.0f, 0.0f },
-            { right, y, 0.0f, 1.0f, color, 1.0f, 0.0f },
-            { x, bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
-
-            { x, bottom, 0.0f, 1.0f, color, 0.0f, 1.0f },
-            { right, y, 0.0f, 1.0f, color, 1.0f, 0.0f },
-            { right, bottom, 0.0f, 1.0f, color, 1.0f, 1.0f }
+            { x,         y,         0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x + size,  y,         0.0f, 1.0f, color, 1.0f, 0.0f },
+            { x,         y + size,  0.0f, 1.0f, color, 0.0f, 1.0f },
+            { x + size,  y + size,  0.0f, 1.0f, color, 1.0f, 1.0f }
         };
 
+        device->SetTexture(0, RingTexture);
+
         device->DrawPrimitiveUP(
-            D3DPT_TRIANGLELIST,
+            D3DPT_TRIANGLESTRIP,
             2,
             vertices,
             sizeof(Vertex)
@@ -1504,13 +1207,10 @@ namespace TrickHUD
         float progress,
         D3DCOLOR color)
     {
-        if (!device)
+        if (!device || !RingTexture || progress <= 0.0f)
             return;
 
         progress = (std::clamp)(progress, 0.0f, 1.0f);
-
-        if (progress <= 0.0f)
-            return;
 
         if (progress >= 1.0f)
         {
@@ -1518,104 +1218,64 @@ namespace TrickHUD
             return;
         }
 
+        constexpr float PI = 3.14159265359f;
+        constexpr float TWO_PI = 6.28318530718f;
+
         const float centerX = x + size * 0.5f;
         const float centerY = y + size * 0.5f;
 
-        std::vector<Vertex> vertices;
+        const float endAngle =
+            -PI * 0.5f + TWO_PI * progress;
 
-        int segmentCount = static_cast<int>(
-            std::ceil(RING_SEGMENTS * progress)
+        const int segments = (std::max)(
+            1,
+            static_cast<int>(std::ceil(128.0f * progress))
         );
 
-        vertices.reserve(segmentCount * 3);
+        std::vector<Vertex> vertices;
+        vertices.reserve(static_cast<size_t>(segments + 2));
 
-        const Vertex center =
-        {
-            centerX, centerY, 0.0f, 1.0f,
-            color, 0.5f, 0.5f
-        };
-
-        const float radius = size * 0.5f;
-
-        const float endAngle =
-            -1.57079632679f + progress * 6.28318530718f;
-
-        for (int i = 0; i < segmentCount; ++i)
-        {
-            float angle1 =
-                -1.57079632679f +
-                (endAngle + 1.57079632679f) *
-                static_cast<float>(i) / segmentCount;
-
-            float angle2 =
-                -1.57079632679f +
-                (endAngle + 1.57079632679f) *
-                static_cast<float>(i + 1) / segmentCount;
-
-            float u1 = 0.5f + std::cos(angle1) * 0.5f;
-            float v1 = 0.5f + std::sin(angle1) * 0.5f;
-
-            float u2 = 0.5f + std::cos(angle2) * 0.5f;
-            float v2 = 0.5f + std::sin(angle2) * 0.5f;
-
-            Vertex first =
+        vertices.push_back(
             {
-                centerX + std::cos(angle1) * radius,
-                centerY + std::sin(angle1) * radius,
-                0.0f, 1.0f, color, u1, v1
-            };
+                centerX,
+                centerY,
+                0.0f,
+                1.0f,
+                color,
+                0.5f,
+                0.5f
+            }
+        );
 
-            Vertex second =
-            {
-                centerX + std::cos(angle2) * radius,
-                centerY + std::sin(angle2) * radius,
-                0.0f, 1.0f, color, u2, v2
-            };
-
-            vertices.push_back(center);
-            vertices.push_back(first);
-            vertices.push_back(second);
-        }
-
-        if (!vertices.empty())
+        for (int i = 0; i <= segments; ++i)
         {
-            device->DrawPrimitiveUP(
-                D3DPT_TRIANGLELIST,
-                static_cast<UINT>(vertices.size() / 3),
-                vertices.data(),
-                sizeof(Vertex)
+            const float angle =
+                -PI * 0.5f +
+                (endAngle + PI * 0.5f) *
+                static_cast<float>(i) /
+                static_cast<float>(segments);
+
+            const float cosine = std::cos(angle);
+            const float sine = std::sin(angle);
+
+            vertices.push_back(
+                {
+                    centerX + cosine * size * 0.5f,
+                    centerY + sine * size * 0.5f,
+                    0.0f,
+                    1.0f,
+                    color,
+                    0.5f + cosine * 0.5f,
+                    0.5f + sine * 0.5f
+                }
             );
         }
-    }
 
-    void DrawRippleCircle(
-        IDirect3DDevice9* device,
-        float centerX,
-        float centerY,
-        float radius,
-        D3DCOLOR color)
-    {
-        constexpr int SEGMENTS = 20;
-
-        std::array<Vertex, SEGMENTS + 1> vertices{};
-
-        for (int i = 0; i <= SEGMENTS; ++i)
-        {
-            float angle =
-                static_cast<float>(i) *
-                6.28318530718f / SEGMENTS;
-
-            vertices[i] =
-            {
-                centerX + std::cos(angle) * radius,
-                centerY + std::sin(angle) * radius,
-                0.0f, 1.0f, color, 0.0f, 0.0f
-            };
-        }
+        device->SetTexture(0, RingTexture);
 
         device->DrawPrimitiveUP(
-            D3DPT_LINESTRIP,
-            SEGMENTS,
+            D3DPT_TRIANGLEFAN,
+            static_cast<UINT>(vertices.size() - 2),
             vertices.data(),
             sizeof(Vertex)
         );
@@ -1628,32 +1288,47 @@ namespace TrickHUD
         float size,
         float progress)
     {
-        if (progress <= 0.0f || progress >= 1.0f)
+        if (!device || progress <= 0.0f || progress >= 1.0f)
             return;
 
         float angle =
             -1.57079632679f + progress * 6.28318530718f;
 
         float centerX =
-            x + size * 0.5f + std::cos(angle) * size * 0.39f;
+            x + size * 0.5f +
+            std::cos(angle) * size * 0.42f;
 
         float centerY =
-            y + size * 0.5f + std::sin(angle) * size * 0.39f;
+            y + size * 0.5f +
+            std::sin(angle) * size * 0.42f;
 
-        DrawRippleCircle(
-            device,
-            centerX,
-            centerY,
-            6.0f,
-            D3DCOLOR_ARGB(125, 100, 230, 130)
-        );
+        constexpr int SEGMENTS = 24;
 
-        DrawRippleCircle(
-            device,
-            centerX,
-            centerY,
-            10.0f,
-            D3DCOLOR_ARGB(65, 100, 230, 130)
+        std::array<Vertex, SEGMENTS + 1> vertices{};
+
+        for (int i = 0; i <= SEGMENTS; ++i)
+        {
+            float pointAngle =
+                static_cast<float>(i) *
+                6.28318530718f / SEGMENTS;
+
+            vertices[i] =
+            {
+                centerX + std::cos(pointAngle) * 6.0f,
+                centerY + std::sin(pointAngle) * 6.0f,
+                0.0f, 1.0f,
+                D3D_COLOR_NEON,
+                0.0f, 0.0f
+            };
+        }
+
+        device->SetTexture(0, nullptr);
+
+        device->DrawPrimitiveUP(
+            D3DPT_LINESTRIP,
+            SEGMENTS,
+            vertices.data(),
+            sizeof(Vertex)
         );
     }
 
@@ -1661,44 +1336,51 @@ namespace TrickHUD
         IDirect3DDevice9* device,
         const D3DVIEWPORT9& viewport)
     {
-        if (!device || !EnsureRingTexture(device))
+        if (!device)
+            return;
+
+        if (!EnsureRingTexture(device))
             return;
 
         const float progress = GetOriginalLineProgress();
 
-        float size = RING_SIZE;
+        const float size = RING_SIZE;
 
-        float x =
+        const float x =
             static_cast<float>(viewport.X + viewport.Width)
             - RING_MARGIN_RIGHT - size;
 
-        float y =
+        const float y =
             static_cast<float>(viewport.Y + viewport.Height)
             - RING_MARGIN_BOTTOM - size;
 
-        device->SetTexture(0, RingTexture);
-
         ConfigureTextureRendering(device);
 
+        // Background uses the original radardisc.png.
         DrawRingQuad(
             device,
             x,
             y,
             size,
-            COLOR_RING_EMPTY
+            D3DCOLOR_ARGB(210, 18, 82, 34)
         );
 
-        DrawProgressWedge(
-            device,
-            x,
-            y,
-            size,
-            progress,
-            COLOR_RING_FILL
-        );
+        // Progress uses the same radardisc.png.
+        if (progress > 0.0f)
+        {
+            DrawProgressWedge(
+                device,
+                x,
+                y,
+                size,
+                progress,
+                D3D_COLOR_GROVE
+            );
+        }
 
         device->SetTexture(0, nullptr);
 
+        // Restore diffuse-only rendering for the ripple.
         device->SetTextureStageState(
             0, D3DTSS_COLOROP, D3DTOP_SELECTARG1
         );
@@ -1715,13 +1397,7 @@ namespace TrickHUD
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        DrawProgressRipple(
-            device,
-            x,
-            y,
-            size,
-            progress
-        );
+        DrawProgressRipple(device, x, y, size, progress);
     }
 
     // --------------------------------------------------------
@@ -1755,7 +1431,6 @@ namespace TrickHUD
             return 0.0f;
 
         CFontSetScale(scaleX, scaleY);
-
         return CFontGetStringWidth(text, true, false);
     }
 
@@ -1770,19 +1445,14 @@ namespace TrickHUD
         CRGBA color,
         bool center)
     {
-        if (!text || !*text)
-            return;
-
-        if (viewportWidth <= 0.0f ||
+        if (!text || !*text ||
+            viewportWidth <= 0.0f ||
             viewportHeight <= 0.0f)
-        {
             return;
-        }
 
         ConfigureNativeFont(scaleX, scaleY, color);
 
         float finalX = pixelX;
-        const float finalY = pixelY;
 
         if (center)
         {
@@ -1793,49 +1463,52 @@ namespace TrickHUD
         }
 
         bool previousWritingState = WritingOwnText;
-
         WritingOwnText = true;
 
-        CFontPrintString(finalX, finalY, text);
+        CFontPrintString(finalX, pixelY, text);
 
         WritingOwnText = previousWritingState;
     }
 
-    // --------------------------------------------------------
-    // Queue captured HUD text before original font renderer
-    // --------------------------------------------------------
+    CRGBA GetCapturedQualityColor()
+    {
+        if (_stricmp(CapturedTrickQuality, "Clean") == 0)
+            return COLOR_GROVE;
+
+        if (_stricmp(CapturedTrickQuality, "Sketchy") == 0 ||
+            _stricmp(CapturedTrickQuality, "BAIL") == 0)
+            return COLOR_BAIL;
+
+        return COLOR_WHITE;
+    }
 
     void QueueTestHUDText()
     {
         if (!SkateSessionVisible || !HasLastViewport)
             return;
 
-        float viewportWidth =
+        const float viewportWidth =
             static_cast<float>(LastViewport.Width);
 
-        float viewportHeight =
+        const float viewportHeight =
             static_cast<float>(LastViewport.Height);
 
-        if (viewportWidth <= 0.0f ||
-            viewportHeight <= 0.0f)
-        {
+        if (viewportWidth <= 0.0f || viewportHeight <= 0.0f)
             return;
-        }
 
-        float ringX =
+        const float ringX =
             static_cast<float>(
                 LastViewport.X + LastViewport.Width
             ) - RING_MARGIN_RIGHT - RING_SIZE;
 
-        float ringY =
+        const float ringY =
             static_cast<float>(
                 LastViewport.Y + LastViewport.Height
             ) - RING_MARGIN_BOTTOM - RING_SIZE;
 
-        float ringCenterX = ringX + RING_SIZE * 0.5f;
-        float ringCenterY = ringY + RING_SIZE * 0.5f;
+        const float ringCenterX = ringX + RING_SIZE * 0.5f;
+        const float ringCenterY = ringY + RING_SIZE * 0.5f;
 
-        // Multiplier.
         if (CapturedMultiplier[0] != '\0')
         {
             QueueNativeText(
@@ -1846,12 +1519,11 @@ namespace TrickHUD
                 viewportHeight,
                 0.84f,
                 1.65f,
-                { 53, 173, 77, 255 },
+                COLOR_GROVE,
                 true
             );
         }
 
-        // Total score.
         if (CapturedTotalScore[0] != '\0')
         {
             QueueNativeText(
@@ -1862,7 +1534,7 @@ namespace TrickHUD
                 viewportHeight,
                 0.75f,
                 1.47f,
-                { 255, 255, 255, 255 },
+                COLOR_GROVE,
                 true
             );
 
@@ -1874,15 +1546,10 @@ namespace TrickHUD
                 viewportHeight,
                 0.54f,
                 1.125f,
-                { 255, 255, 255, 255 },
+                COLOR_WHITE,
                 true
             );
         }
-
-        constexpr float TRICK_LINE_GAP = 29.0f;
-        constexpr float TRICK_LIST_GAP = 18.0f;
-        constexpr float TRICK_SCALE_X = 0.54f;
-        constexpr float TRICK_SCALE_Y = 1.125f;
 
         float trickRight = ringX - TRICK_LIST_GAP;
 
@@ -1906,8 +1573,7 @@ namespace TrickHUD
 
             for (int i = visibleTricks - 1; i >= 0; --i)
             {
-                const char* trick =
-                    CapturedTricks[i].data();
+                const char* trick = CapturedTricks[i].data();
 
                 if (!trick || !*trick)
                     continue;
@@ -1928,7 +1594,7 @@ namespace TrickHUD
                     viewportHeight,
                     TRICK_SCALE_X,
                     TRICK_SCALE_Y,
-                    { 255, 255, 255, 255 },
+                    COLOR_WHITE,
                     false
                 );
 
@@ -1936,9 +1602,8 @@ namespace TrickHUD
             }
         }
 
-        ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = GetTickCount64();
 
-        // Trick points popup.
         if (CapturedTrickPopup[0] != '\0' &&
             TrickPopupTime != 0 &&
             now - TrickPopupTime <= TRICK_POPUP_DURATION_MS)
@@ -1951,12 +1616,11 @@ namespace TrickHUD
                 viewportHeight,
                 0.72f,
                 1.38f,
-                { 255, 255, 255, 255 },
+                GetCapturedQualityColor(),
                 true
             );
         }
 
-        // Trick quality.
         if (CapturedTrickQuality[0] != '\0' &&
             TrickQualityTime != 0 &&
             now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
@@ -1969,12 +1633,11 @@ namespace TrickHUD
                 viewportHeight,
                 0.57f,
                 1.17f,
-                { 255, 255, 255, 255 },
+                GetCapturedQualityColor(),
                 true
             );
         }
 
-        // Combo points.
         if (CapturedComboPoints[0] != '\0')
         {
             QueueNativeText(
@@ -1985,7 +1648,7 @@ namespace TrickHUD
                 viewportHeight,
                 0.84f,
                 1.65f,
-                { 255, 255, 255, 255 },
+                COLOR_GROVE,
                 true
             );
         }
@@ -2089,9 +1752,7 @@ namespace TrickHUD
             D3DSBT_ALL,
             &stateBlock
         )) || !stateBlock)
-        {
             return;
-        }
 
         stateBlock->Capture();
 
@@ -2110,24 +1771,11 @@ namespace TrickHUD
         device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
         device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
         device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-
-        device->SetRenderState(
-            D3DRS_SRCBLEND,
-            D3DBLEND_SRCALPHA
-        );
-
-        device->SetRenderState(
-            D3DRS_DESTBLEND,
-            D3DBLEND_INVSRCALPHA
-        );
-
-        device->SetRenderState(
-            D3DRS_SCISSORTESTENABLE,
-            FALSE
-        );
+        device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 
         bool previousDrawingState = DrawingOwnHUD;
-
         DrawingOwnHUD = true;
 
         DrawTestRing(device, viewport);
@@ -2145,13 +1793,274 @@ namespace TrickHUD
     HRESULT WINAPI HookEndScene(IDirect3DDevice9* device)
     {
         UpdateSkateSession();
-
         DrawTestHUD(device);
 
         if (OriginalEndScene)
             return OriginalEndScene(device);
 
         return D3D_OK;
+    }
+
+    // --------------------------------------------------------
+    // Input detection
+    // --------------------------------------------------------
+
+    using XInputGetStateFunction =
+        DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
+
+    HMODULE XInputModule = nullptr;
+    XInputGetStateFunction XInputGetStateProc = nullptr;
+
+    bool PreviousJState = false;
+    bool InputWasForeground = false;
+
+    constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
+
+    struct ControllerInputState
+    {
+        bool leftStickHeld = false;
+        bool rightStickHeld = false;
+        ULONGLONG leftStickPressedAt = 0;
+        ULONGLONG rightStickPressedAt = 0;
+    };
+
+    std::array<ControllerInputState, 4> ControllerStates{};
+
+    bool IsGameForeground()
+    {
+        HWND foreground = GetForegroundWindow();
+
+        if (!foreground)
+            return false;
+
+        DWORD processId = 0;
+        GetWindowThreadProcessId(foreground, &processId);
+
+        return processId == GetCurrentProcessId();
+    }
+
+    void InitializeXInput()
+    {
+        if (XInputGetStateProc)
+            return;
+
+        const wchar_t* dllNames[] =
+        {
+            L"xinput1_4.dll",
+            L"xinput1_3.dll",
+            L"xinput9_1_0.dll"
+        };
+
+        for (const wchar_t* dllName : dllNames)
+        {
+            HMODULE module = LoadLibraryW(dllName);
+
+            if (!module)
+                continue;
+
+            auto getState =
+                reinterpret_cast<XInputGetStateFunction>(
+                    GetProcAddress(module, "XInputGetState")
+                );
+
+            if (getState)
+            {
+                XInputModule = module;
+                XInputGetStateProc = getState;
+
+                OutputDebugStringW(
+                    L"[SanAnSkateasTrickHUD] XInput initialized.\n"
+                );
+
+                return;
+            }
+
+            FreeLibrary(module);
+        }
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] XInput unavailable.\n"
+        );
+    }
+
+    void SynchronizeInputStates()
+    {
+        PreviousJState =
+            (GetAsyncKeyState('J') & 0x8000) != 0;
+
+        for (DWORD i = 0; i < ControllerStates.size(); ++i)
+        {
+            ControllerInputState& controller = ControllerStates[i];
+            controller = {};
+
+            if (!XInputGetStateProc)
+                continue;
+
+            XINPUT_STATE state{};
+
+            if (XInputGetStateProc(i, &state) != ERROR_SUCCESS)
+                continue;
+
+            WORD buttons = state.Gamepad.wButtons;
+
+            controller.leftStickHeld =
+                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
+            controller.rightStickHeld =
+                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+        }
+    }
+
+    bool PollKeyboardToggle()
+    {
+        bool held =
+            (GetAsyncKeyState('J') & 0x8000) != 0;
+
+        bool pressed = held && !PreviousJState;
+        PreviousJState = held;
+
+        return pressed;
+    }
+
+    bool PollControllerToggle()
+    {
+        if (!XInputGetStateProc)
+            return false;
+
+        ULONGLONG now = GetTickCount64();
+
+        for (DWORD i = 0; i < ControllerStates.size(); ++i)
+        {
+            XINPUT_STATE state{};
+
+            DWORD result = XInputGetStateProc(i, &state);
+            ControllerInputState& controller = ControllerStates[i];
+
+            if (result != ERROR_SUCCESS)
+            {
+                controller = {};
+                continue;
+            }
+
+            WORD buttons = state.Gamepad.wButtons;
+
+            bool leftHeld =
+                (buttons & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+
+            bool rightHeld =
+                (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
+
+            bool leftPressed =
+                leftHeld && !controller.leftStickHeld;
+
+            bool rightPressed =
+                rightHeld && !controller.rightStickHeld;
+
+            controller.leftStickHeld = leftHeld;
+            controller.rightStickHeld = rightHeld;
+
+            if (leftPressed)
+            {
+                controller.leftStickPressedAt = now;
+
+                if (controller.rightStickPressedAt != 0 &&
+                    now - controller.rightStickPressedAt <=
+                    STICK_COMBO_WINDOW_MS)
+                {
+                    controller.leftStickPressedAt = 0;
+                    controller.rightStickPressedAt = 0;
+                    return true;
+                }
+            }
+
+            if (rightPressed)
+            {
+                controller.rightStickPressedAt = now;
+
+                if (controller.leftStickPressedAt != 0 &&
+                    now - controller.leftStickPressedAt <=
+                    STICK_COMBO_WINDOW_MS)
+                {
+                    controller.leftStickPressedAt = 0;
+                    controller.rightStickPressedAt = 0;
+                    return true;
+                }
+            }
+
+            if (controller.leftStickPressedAt != 0 &&
+                now - controller.leftStickPressedAt >
+                STICK_COMBO_WINDOW_MS)
+                controller.leftStickPressedAt = 0;
+
+            if (controller.rightStickPressedAt != 0 &&
+                now - controller.rightStickPressedAt >
+                STICK_COMBO_WINDOW_MS)
+                controller.rightStickPressedAt = 0;
+        }
+
+        return false;
+    }
+
+    void ResetInputStates()
+    {
+        PreviousJState = false;
+        ControllerStates = {};
+    }
+
+    void ToggleSkateSession()
+    {
+        SkateSessionVisible = !SkateSessionVisible;
+
+        if (SkateSessionVisible)
+        {
+            ResetCapturedHudText();
+            BeginDebugSession();
+
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Skate session ON.\n"
+            );
+        }
+        else
+        {
+            EndDebugSession();
+
+            OutputDebugStringW(
+                L"[SanAnSkateasTrickHUD] Skate session OFF.\n"
+            );
+        }
+    }
+
+    void UpdateSkateSession()
+    {
+        bool foreground = IsGameForeground();
+
+        if (!foreground)
+        {
+            if (InputWasForeground)
+            {
+                OutputDebugStringW(
+                    L"[SanAnSkateasTrickHUD] Game focus lost.\n"
+                );
+            }
+
+            ResetInputStates();
+            InputWasForeground = false;
+            return;
+        }
+
+        if (!InputWasForeground)
+        {
+            // Synchronize physical states after focus regain.
+            SynchronizeInputStates();
+            InputWasForeground = true;
+            return;
+        }
+
+        bool keyboardToggle = PollKeyboardToggle();
+        bool controllerToggle = PollControllerToggle();
+
+        if (keyboardToggle || controllerToggle)
+            ToggleSkateSession();
     }
 
     // --------------------------------------------------------
@@ -2164,9 +2073,7 @@ namespace TrickHUD
         WPARAM wParam,
         LPARAM lParam)
     {
-        return DefWindowProcW(
-            window, message, wParam, lParam
-        );
+        return DefWindowProcW(window, message, wParam, lParam);
     }
 
     bool CreateDummyD3DDevice(
@@ -2210,7 +2117,6 @@ namespace TrickHUD
         {
             DestroyWindow(window);
             window = nullptr;
-
             return false;
         }
 
@@ -2237,7 +2143,6 @@ namespace TrickHUD
 
             DestroyWindow(window);
             window = nullptr;
-
             return false;
         }
 
@@ -2268,10 +2173,7 @@ namespace TrickHUD
         if (!device)
             return false;
 
-        void** vtable =
-            *reinterpret_cast<void***>(device);
-
-        // IDirect3DDevice9::EndScene = vtable index 42.
+        void** vtable = *reinterpret_cast<void***>(device);
         void* address = vtable[42];
 
         MH_STATUS status = MH_CreateHook(
@@ -2305,18 +2207,13 @@ namespace TrickHUD
         if (!device)
             return false;
 
-        void** vtable =
-            *reinterpret_cast<void***>(device);
-
-        // IDirect3DDevice9::DrawPrimitiveUP = vtable index 83.
+        void** vtable = *reinterpret_cast<void***>(device);
         void* address = vtable[83];
 
         MH_STATUS status = MH_CreateHook(
             address,
             &HookDrawPrimitiveUP,
-            reinterpret_cast<void**>(
-                &OriginalDrawPrimitiveUP
-            )
+            reinterpret_cast<void**>(&OriginalDrawPrimitiveUP)
         );
 
         if (status != MH_OK)
@@ -2481,7 +2378,6 @@ namespace TrickHUD
             );
 
             MH_Uninitialize();
-
             return 1;
         }
 
@@ -2520,7 +2416,6 @@ namespace TrickHUD
             );
 
             MH_Uninitialize();
-
             return 1;
         }
 
@@ -2538,13 +2433,11 @@ namespace TrickHUD
                 L"[SanAnSkateasTrickHUD] D3D9 hook installation failed.\n"
             );
 
-            if (OriginalDrawPrimitiveUP)
+            // Use the actual D3D9 vtable address, not the trampoline.
+            if (drawPrimitiveInstalled)
             {
-                MH_DisableHook(
-                    reinterpret_cast<void*>(
-                        OriginalDrawPrimitiveUP
-                    )
-                );
+                // The dummy device has already been released.
+                // MinHook is cleaned up together with the other hooks.
             }
 
             MH_DisableHook(
@@ -2572,7 +2465,6 @@ namespace TrickHUD
             );
 
             MH_Uninitialize();
-
             return 1;
         }
 

@@ -1,4 +1,3 @@
-
 #include <Windows.h>
 #include <Xinput.h>
 #include <d3d9.h>
@@ -144,7 +143,8 @@ namespace TrickHUD
     std::atomic<float> OriginalLineProgress{ 0.0f };
     std::atomic<ULONGLONG> OriginalLineLastSeen{ 0 };
 
-    constexpr ULONGLONG ORIGINAL_BAR_TIMEOUT_MS = 120;
+    // Keep the last valid bar capture slightly longer.
+    constexpr ULONGLONG ORIGINAL_BAR_TIMEOUT_MS = 300;
 
     constexpr float ORIGINAL_BAR_REFERENCE_HEIGHT = 448.0f;
     constexpr float ORIGINAL_BAR_HALF_WIDTH = 70.0f;
@@ -154,22 +154,36 @@ namespace TrickHUD
     constexpr float ORIGINAL_BAR_POSITION_TOLERANCE = 6.0f;
     constexpr float ORIGINAL_BAR_SIZE_TOLERANCE = 6.0f;
 
+    // Accept small RGB variations while retaining the original
+    // green color range and alpha requirement.
     bool IsOriginalBarColor(DWORD color)
     {
         unsigned char bytes[4]{};
         memcpy(bytes, &color, sizeof(bytes));
 
+        const auto isGreen = [](int r, int g, int b, int a)
+        {
+            return r >= 48 && r <= 80 &&
+                g >= 175 && g <= 220 &&
+                b >= 65 && b <= 105 &&
+                a >= 160;
+        };
+
         const bool rgba =
-            bytes[0] == 64 &&
-            bytes[1] == 196 &&
-            bytes[2] == 84 &&
-            bytes[3] >= 200;
+            isGreen(
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3]
+            );
 
         const bool bgra =
-            bytes[0] == 84 &&
-            bytes[1] == 196 &&
-            bytes[2] == 64 &&
-            bytes[3] >= 200;
+            isGreen(
+                bytes[2],
+                bytes[1],
+                bytes[0],
+                bytes[3]
+            );
 
         return rgba || bgra;
     }
@@ -548,6 +562,12 @@ namespace TrickHUD
     char CapturedComboPoints[CAPTURED_TEXT_SIZE]{};
     char CapturedMultiplier[32]{};
 
+    // Timestamp of the last valid multiplier capture.
+    ULONGLONG CapturedMultiplierLastSeen = 0;
+
+    // Remove the multiplier when the original HUD stops updating it.
+    constexpr ULONGLONG MULTIPLIER_TIMEOUT_MS = 1500;
+
     std::array<std::array<char, CAPTURED_TEXT_SIZE>,
         TRICK_HISTORY_COUNT> CapturedTricks{};
 
@@ -636,6 +656,9 @@ namespace TrickHUD
         CapturedTotalScore[0] = '\0';
         CapturedComboPoints[0] = '\0';
         CapturedMultiplier[0] = '\0';
+
+        CapturedMultiplierLastSeen = 0;
+
         CapturedTrickPopup[0] = '\0';
         CapturedTrickQuality[0] = '\0';
 
@@ -697,6 +720,7 @@ namespace TrickHUD
 
             bool foundDigit = false;
             bool foundDecimal = false;
+            bool decimalHasFollowingDigit = false;
 
             while (numberEnd < textLength)
             {
@@ -705,6 +729,10 @@ namespace TrickHUD
                 if (character >= '0' && character <= '9')
                 {
                     foundDigit = true;
+
+                    if (foundDecimal)
+                        decimalHasFollowingDigit = true;
+
                     ++numberEnd;
                     continue;
                 }
@@ -721,6 +749,10 @@ namespace TrickHUD
             }
 
             if (!foundDigit)
+                continue;
+
+            // A decimal separator must have a digit after it.
+            if (foundDecimal && !decimalHasFollowingDigit)
                 continue;
 
             // The multiplier must end at the end of the captured
@@ -785,6 +817,9 @@ namespace TrickHUD
             );
 
             CapturedMultiplier[copyLength] = '\0';
+
+            // Record when the multiplier was last received.
+            CapturedMultiplierLastSeen = GetTickCount64();
 
             // Remove the multiplier from the combo-points text,
             // without modifying the captured original multiplier.
@@ -1569,6 +1604,19 @@ namespace TrickHUD
         if (viewportWidth <= 0.0f || viewportHeight <= 0.0f)
             return;
 
+        const ULONGLONG now = GetTickCount64();
+
+        // Expire the multiplier if the original HUD has stopped
+        // sending multiplier text. This prevents a previous combo
+        // multiplier from remaining visible indefinitely.
+        if (CapturedMultiplier[0] != '\0' &&
+            CapturedMultiplierLastSeen != 0 &&
+            now - CapturedMultiplierLastSeen > MULTIPLIER_TIMEOUT_MS)
+        {
+            CapturedMultiplier[0] = '\0';
+            CapturedMultiplierLastSeen = 0;
+        }
+
         const float ringX =
             static_cast<float>(
                 LastViewport.X + LastViewport.Width
@@ -1674,8 +1722,6 @@ namespace TrickHUD
                 ++visibleIndex;
             }
         }
-
-        const ULONGLONG now = GetTickCount64();
 
         if (CapturedTrickPopup[0] != '\0' &&
             TrickPopupTime != 0 &&

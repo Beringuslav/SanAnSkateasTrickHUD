@@ -25,11 +25,14 @@ static_assert(sizeof(void*) == 4,
 namespace TrickHUD
 {
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
+    using DrawPrimitiveUPFunction = HRESULT(WINAPI*)(
+        IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
     using DrawFontsFunction = void(__cdecl*)();
     using ProcessCurrentStringFunction =
         short(__cdecl*)(bool, float, float, const char*);
 
     EndSceneFunction OriginalEndScene = nullptr;
+    DrawPrimitiveUPFunction OriginalDrawPrimitiveUP = nullptr;
     DrawFontsFunction OriginalDrawFonts = nullptr;
     ProcessCurrentStringFunction OriginalProcessCurrentString = nullptr;
 
@@ -597,9 +600,7 @@ namespace TrickHUD
     // HUD configuration
     // --------------------------------------------------------
 
-    constexpr float TEST_PROGRESS = 0.68f;
-
-    constexpr float RING_SIZE = 128.0f;
+    constexpr float RING_SIZE = 256.0f;
     constexpr float RING_MARGIN_RIGHT = 28.0f;
     constexpr float RING_MARGIN_BOTTOM = 65.0f;
 
@@ -610,6 +611,288 @@ namespace TrickHUD
 
     constexpr D3DCOLOR COLOR_RING_EMPTY =
         D3DCOLOR_ARGB(150, 13, 47, 25);
+
+    // --------------------------------------------------------
+    // Original SanAnSkateas line timer capture
+    // --------------------------------------------------------
+
+    // The original bar is drawn at:
+    // X = W / 2 - 70 * (H / 448)
+    // Y = H - 46 * (H / 448)
+    // Width = 140 * (H / 448) * line_time
+    // Height = 3 * (H / 448)
+    //
+    // The game draws its filled part using RGB(64, 196, 84).
+
+    volatile LONG CapturedLineProgress = 0;
+    volatile DWORD LastCapturedLineTick = 0;
+
+    constexpr DWORD LINE_PROGRESS_TIMEOUT_MS = 120;
+    constexpr LONG LINE_PROGRESS_SCALE = 10000;
+
+    thread_local bool DrawingOwnHUD = false;
+
+    bool IsOriginalLineBarColor(DWORD color)
+    {
+        // Both common D3DCOLOR channel arrangements are accepted.
+        const DWORD first = D3DCOLOR_ARGB(255, 64, 196, 84);
+        const DWORD second = D3DCOLOR_ARGB(255, 84, 196, 64);
+
+        if (color == first || color == second)
+            return true;
+
+        // Also accept the same RGB values with a non-opaque alpha.
+        DWORD rgb = color & 0x00FFFFFF;
+
+        return rgb == (first & 0x00FFFFFF) ||
+            rgb == (second & 0x00FFFFFF);
+    }
+
+    UINT GetPrimitiveVertexCount(
+        D3DPRIMITIVETYPE primitiveType,
+        UINT primitiveCount)
+    {
+        if (primitiveCount == 0 || primitiveCount > 64)
+            return 0;
+
+        switch (primitiveType)
+        {
+        case D3DPT_TRIANGLELIST:
+            return primitiveCount * 3;
+
+        case D3DPT_TRIANGLESTRIP:
+        case D3DPT_TRIANGLEFAN:
+            return primitiveCount + 2;
+
+        default:
+            return 0;
+        }
+    }
+
+    bool TryCaptureLineBarFromColorOffset(
+        const unsigned char* vertexData,
+        UINT vertexCount,
+        UINT stride,
+        UINT colorOffset,
+        float expectedLeft,
+        float expectedY,
+        float expectedWidth,
+        float expectedHeight,
+        float tolerance,
+        float& capturedProgress)
+    {
+        if (!vertexData || stride < 20 ||
+            colorOffset + sizeof(DWORD) > stride)
+        {
+            return false;
+        }
+
+        float minX = 1.0e9f;
+        float minY = 1.0e9f;
+        float maxX = -1.0e9f;
+        float maxY = -1.0e9f;
+
+        UINT matchingVertices = 0;
+
+        for (UINT i = 0; i < vertexCount; ++i)
+        {
+            const unsigned char* vertex =
+                vertexData + static_cast<size_t>(i) * stride;
+
+            DWORD color = 0;
+            memcpy(&color, vertex + colorOffset, sizeof(color));
+
+            if (!IsOriginalLineBarColor(color))
+                continue;
+
+            float x = 0.0f;
+            float y = 0.0f;
+
+            // RenderWare Im2D vertices use XYZRHW at the beginning.
+            memcpy(&x, vertex, sizeof(float));
+            memcpy(&y, vertex + sizeof(float), sizeof(float));
+
+            if (!std::isfinite(x) || !std::isfinite(y))
+                continue;
+
+            if (x < expectedLeft - tolerance ||
+                x > expectedLeft + expectedWidth + tolerance ||
+                y < expectedY - tolerance ||
+                y > expectedY + expectedHeight + tolerance)
+            {
+                continue;
+            }
+
+            minX = (std::min)(minX, x);
+            minY = (std::min)(minY, y);
+            maxX = (std::max)(maxX, x);
+            maxY = (std::max)(maxY, y);
+
+            ++matchingVertices;
+        }
+
+        if (matchingVertices < 3)
+            return false;
+
+        float width = maxX - minX;
+        float height = maxY - minY;
+
+        if (std::fabs(minX - expectedLeft) > tolerance ||
+            std::fabs(minY - expectedY) > tolerance ||
+            std::fabs(height - expectedHeight) > tolerance * 2.0f)
+        {
+            return false;
+        }
+
+        if (width <= 0.1f ||
+            width > expectedWidth + tolerance)
+        {
+            return false;
+        }
+
+        capturedProgress = std::clamp(
+            width / expectedWidth, 0.0f, 1.0f
+        );
+
+        return true;
+    }
+
+    void CaptureOriginalLineBar(
+        IDirect3DDevice9* device,
+        D3DPRIMITIVETYPE primitiveType,
+        UINT primitiveCount,
+        const void* vertexStreamZeroData,
+        UINT vertexStreamZeroStride)
+    {
+        if (!device || !vertexStreamZeroData ||
+            !SkateSessionVisible || DrawingOwnHUD)
+        {
+            return;
+        }
+
+        if (vertexStreamZeroStride < 20 ||
+            vertexStreamZeroStride > 128)
+        {
+            return;
+        }
+
+        UINT vertexCount =
+            GetPrimitiveVertexCount(primitiveType, primitiveCount);
+
+        if (vertexCount < 3 || vertexCount > 128)
+            return;
+
+        D3DVIEWPORT9 viewport{};
+
+        if (FAILED(device->GetViewport(&viewport)) ||
+            viewport.Width == 0 || viewport.Height == 0)
+        {
+            return;
+        }
+
+        const float scale =
+            static_cast<float>(viewport.Height) / 448.0f;
+
+        const float expectedLeft =
+            static_cast<float>(viewport.X) +
+            static_cast<float>(viewport.Width) * 0.5f -
+            70.0f * scale;
+
+        const float expectedY =
+            static_cast<float>(viewport.Y) +
+            static_cast<float>(viewport.Height) -
+            46.0f * scale;
+
+        const float expectedWidth = 140.0f * scale;
+        const float expectedHeight = 3.0f * scale;
+
+        const float tolerance =
+            (std::max)(4.0f, 4.0f * scale);
+
+        const unsigned char* vertexData =
+            static_cast<const unsigned char*>(vertexStreamZeroData);
+
+        float progress = 0.0f;
+
+        // Search aligned DWORD fields because the exact RenderWare
+        // vertex layout may differ between rendering paths.
+        for (UINT colorOffset = 12;
+            colorOffset + sizeof(DWORD) <= vertexStreamZeroStride;
+            colorOffset += 4)
+        {
+            if (TryCaptureLineBarFromColorOffset(
+                vertexData,
+                vertexCount,
+                vertexStreamZeroStride,
+                colorOffset,
+                expectedLeft,
+                expectedY,
+                expectedWidth,
+                expectedHeight,
+                tolerance,
+                progress))
+            {
+                LONG scaledProgress = static_cast<LONG>(
+                    std::lround(progress * LINE_PROGRESS_SCALE)
+                );
+
+                InterlockedExchange(
+                    &CapturedLineProgress,
+                    scaledProgress
+                );
+
+                InterlockedExchange(
+                    reinterpret_cast<volatile LONG*>(&LastCapturedLineTick),
+                    static_cast<LONG>(GetTickCount())
+                );
+
+                return;
+            }
+        }
+    }
+
+    float GetCapturedLineProgress()
+    {
+        DWORD lastTick = static_cast<DWORD>(
+            InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&LastCapturedLineTick),
+                0,
+                0
+            )
+        );
+
+        if (lastTick == 0)
+            return 0.0f;
+
+        DWORD now = GetTickCount();
+
+        if (now - lastTick > LINE_PROGRESS_TIMEOUT_MS)
+        {
+            InterlockedExchange(&CapturedLineProgress, 0);
+            return 0.0f;
+        }
+
+        LONG progress = InterlockedCompareExchange(
+            &CapturedLineProgress, 0, 0
+        );
+
+        return std::clamp(
+            static_cast<float>(progress) /
+            static_cast<float>(LINE_PROGRESS_SCALE),
+            0.0f,
+            1.0f
+        );
+    }
+
+    void ResetCapturedLineProgress()
+    {
+        InterlockedExchange(&CapturedLineProgress, 0);
+
+        InterlockedExchange(
+            reinterpret_cast<volatile LONG*>(&LastCapturedLineTick),
+            0
+        );
+    }
 
     // --------------------------------------------------------
     // Skate session input detection
@@ -821,6 +1104,7 @@ namespace TrickHUD
         if (SkateSessionVisible)
         {
             ResetCapturedHudText();
+            ResetCapturedLineProgress();
             BeginDebugSession();
 
             OutputDebugStringW(
@@ -829,6 +1113,7 @@ namespace TrickHUD
         }
         else
         {
+            ResetCapturedLineProgress();
             EndDebugSession();
 
             OutputDebugStringW(
@@ -1294,6 +1579,8 @@ namespace TrickHUD
             static_cast<float>(viewport.Y + viewport.Height)
             - RING_MARGIN_BOTTOM - size;
 
+        const float progress = GetCapturedLineProgress();
+
         device->SetTexture(0, RingTexture);
         ConfigureTextureRendering(device);
 
@@ -1301,7 +1588,7 @@ namespace TrickHUD
 
         DrawProgressWedge(
             device, x, y, size,
-            TEST_PROGRESS, COLOR_RING_FILL
+            progress, COLOR_RING_FILL
         );
 
         device->SetTexture(0, nullptr);
@@ -1322,7 +1609,7 @@ namespace TrickHUD
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        DrawProgressRipple(device, x, y, size, TEST_PROGRESS);
+        DrawProgressRipple(device, x, y, size, progress);
     }
 
     // --------------------------------------------------------
@@ -1422,11 +1709,11 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedMultiplier,
                 ringCenterX,
-                ringCenterY - 8.0f,
+                ringCenterY - 12.0f,
                 viewportWidth,
                 viewportHeight,
-                0.56f,
-                1.10f,
+                0.84f,
+                1.65f,
                 { 53, 173, 77, 255 },
                 true
             );
@@ -1437,11 +1724,11 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTotalScore,
                 ringCenterX,
-                ringY - 43.0f,
+                ringY - 60.0f,
                 viewportWidth,
                 viewportHeight,
-                0.50f,
-                0.98f,
+                0.75f,
+                1.47f,
                 { 255, 255, 255, 255 },
                 true
             );
@@ -1449,20 +1736,20 @@ namespace TrickHUD
             QueueNativeText(
                 "SCORE",
                 ringCenterX,
-                ringY - 22.0f,
+                ringY - 32.0f,
                 viewportWidth,
                 viewportHeight,
-                0.36f,
-                0.75f,
+                0.54f,
+                1.125f,
                 { 255, 255, 255, 255 },
                 true
             );
         }
 
-        constexpr float TRICK_LINE_GAP = 19.0f;
-        constexpr float TRICK_LIST_GAP = 12.0f;
-        constexpr float TRICK_SCALE_X = 0.36f;
-        constexpr float TRICK_SCALE_Y = 0.75f;
+        constexpr float TRICK_LINE_GAP = 28.5f;
+        constexpr float TRICK_LIST_GAP = 18.0f;
+        constexpr float TRICK_SCALE_X = 0.54f;
+        constexpr float TRICK_SCALE_Y = 1.125f;
 
         float trickRight = ringX - TRICK_LIST_GAP;
         int visibleTricks = 0;
@@ -1521,11 +1808,11 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickPopup,
                 ringCenterX,
-                ringY + RING_SIZE + 8.0f,
+                ringY + RING_SIZE + 12.0f,
                 viewportWidth,
                 viewportHeight,
-                0.48f,
-                0.92f,
+                0.72f,
+                1.38f,
                 { 255, 255, 255, 255 },
                 true
             );
@@ -1538,11 +1825,11 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickQuality,
                 ringCenterX,
-                ringY + RING_SIZE + 25.0f,
+                ringY + RING_SIZE + 42.0f,
                 viewportWidth,
                 viewportHeight,
-                0.38f,
-                0.78f,
+                0.57f,
+                1.17f,
                 { 255, 255, 255, 255 },
                 true
             );
@@ -1553,11 +1840,11 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedComboPoints,
                 ringCenterX,
-                ringY + RING_SIZE + 43.0f,
+                ringY + RING_SIZE + 74.0f,
                 viewportWidth,
                 viewportHeight,
-                0.56f,
-                1.10f,
+                0.84f,
+                1.65f,
                 { 255, 255, 255, 255 },
                 true
             );
@@ -1605,6 +1892,42 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
+    // Hook: IDirect3DDevice9::DrawPrimitiveUP
+    // --------------------------------------------------------
+
+    HRESULT WINAPI HookDrawPrimitiveUP(
+        IDirect3DDevice9* device,
+        D3DPRIMITIVETYPE primitiveType,
+        UINT primitiveCount,
+        const void* vertexStreamZeroData,
+        UINT vertexStreamZeroStride)
+    {
+        if (!DrawingOwnHUD)
+        {
+            CaptureOriginalLineBar(
+                device,
+                primitiveType,
+                primitiveCount,
+                vertexStreamZeroData,
+                vertexStreamZeroStride
+            );
+        }
+
+        if (OriginalDrawPrimitiveUP)
+        {
+            return OriginalDrawPrimitiveUP(
+                device,
+                primitiveType,
+                primitiveCount,
+                vertexStreamZeroData,
+                vertexStreamZeroStride
+            );
+        }
+
+        return D3DERR_INVALIDCALL;
+    }
+
+    // --------------------------------------------------------
     // Draw ring HUD
     // --------------------------------------------------------
 
@@ -1630,6 +1953,9 @@ namespace TrickHUD
         }
 
         stateBlock->Capture();
+
+        bool previousDrawingState = DrawingOwnHUD;
+        DrawingOwnHUD = true;
 
         device->SetTexture(0, nullptr);
         device->SetPixelShader(nullptr);
@@ -1661,6 +1987,8 @@ namespace TrickHUD
 
         stateBlock->Apply();
         stateBlock->Release();
+
+        DrawingOwnHUD = previousDrawingState;
     }
 
     // --------------------------------------------------------
@@ -1679,7 +2007,7 @@ namespace TrickHUD
     }
 
     // --------------------------------------------------------
-    // Dummy window for obtaining D3D9 method address
+    // Dummy window for obtaining D3D9 method addresses
     // --------------------------------------------------------
 
     LRESULT CALLBACK DummyWindowProc(
@@ -1754,31 +2082,68 @@ namespace TrickHUD
             return false;
         }
 
-        // IDirect3DDevice9::EndScene vtable index: 42.
         void** vtable = *reinterpret_cast<void***>(device);
-        void* endSceneAddress = vtable[42];
 
-        MH_STATUS status = MH_CreateHook(
+        // IDirect3DDevice9 vtable:
+        // EndScene       = 42
+        // DrawPrimitiveUP = 83
+        void* endSceneAddress = vtable[42];
+        void* drawPrimitiveUPAddress = vtable[83];
+
+        MH_STATUS endSceneStatus = MH_CreateHook(
             endSceneAddress,
             &HookEndScene,
             reinterpret_cast<void**>(&OriginalEndScene)
         );
 
-        if (status == MH_OK)
-            status = MH_EnableHook(endSceneAddress);
+        if (endSceneStatus == MH_OK)
+        {
+            endSceneStatus = MH_EnableHook(endSceneAddress);
+        }
+
+        if (endSceneStatus != MH_OK)
+        {
+            MH_RemoveHook(endSceneAddress);
+
+            device->Release();
+            d3d->Release();
+            DestroyWindow(window);
+            return false;
+        }
+
+        MH_STATUS drawPrimitiveStatus = MH_CreateHook(
+            drawPrimitiveUPAddress,
+            &HookDrawPrimitiveUP,
+            reinterpret_cast<void**>(&OriginalDrawPrimitiveUP)
+        );
+
+        if (drawPrimitiveStatus == MH_OK)
+        {
+            drawPrimitiveStatus = MH_EnableHook(drawPrimitiveUPAddress);
+        }
+
+        if (drawPrimitiveStatus != MH_OK)
+        {
+            MH_DisableHook(endSceneAddress);
+            MH_RemoveHook(endSceneAddress);
+            MH_RemoveHook(drawPrimitiveUPAddress);
+
+            device->Release();
+            d3d->Release();
+            DestroyWindow(window);
+            return false;
+        }
 
         device->Release();
         d3d->Release();
         DestroyWindow(window);
 
-        if (status != MH_OK)
-        {
-            MH_RemoveHook(endSceneAddress);
-            return false;
-        }
-
         OutputDebugStringW(
             L"[SanAnSkateasTrickHUD] EndScene hook installed.\n"
+        );
+
+        OutputDebugStringW(
+            L"[SanAnSkateasTrickHUD] DrawPrimitiveUP hook installed.\n"
         );
 
         return true;

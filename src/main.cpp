@@ -330,18 +330,23 @@ namespace TrickHUD
         const float width = maxX - minX;
         const float height = maxY - minY;
 
-        if (width < 2.5f || height <= 0.0f)
+        if (width < 1.0f || height <= 0.0f)
             return false;
 
-        // A multiplier progress bar is a short, thin horizontal element
-        // around the lower center of the game viewport.
+        // SanAnSkateas may submit the bar with slightly different geometry
+        // depending on resolution and progress. Identify a small green,
+        // horizontal primitive in the lower central HUD area instead of
+        // requiring one exact pixel position.
         const float centerX = (minX + maxX) * 0.5f;
         const float centerY = (minY + maxY) * 0.5f;
+        const float viewportBottom =
+            static_cast<float>(LastViewport.Y + LastViewport.Height);
 
-        const float maxWidth = 220.0f * scale;
-        const float maxHeight = 12.0f * scale;
-        const float centerXTolerance = 160.0f * scale;
-        const float centerYTolerance = 42.0f * scale;
+        const float maxWidth = 300.0f * scale;
+        const float maxHeight = 24.0f * scale;
+        const float centerXTolerance = 280.0f * scale;
+        const float lowerAreaTop = viewportBottom - 190.0f * scale;
+        const float lowerAreaBottom = viewportBottom - 8.0f * scale;
 
         if (width > maxWidth || height > maxHeight)
             return false;
@@ -349,10 +354,10 @@ namespace TrickHUD
         if (std::fabs(centerX - expectedCenterX) > centerXTolerance)
             return false;
 
-        if (std::fabs(centerY - expectedCenterY) > centerYTolerance)
+        if (centerY < lowerAreaTop || centerY > lowerAreaBottom)
             return false;
 
-        // The original bar's full reference width is 140 pixels at 448p.
+        // Full original width at the reference resolution is about 140 px.
         const float expectedFullWidth = 140.0f * scale;
 
         const float progress = (std::clamp)(
@@ -365,6 +370,15 @@ namespace TrickHUD
         OriginalLineLastSeen.store(GetTickCount64(), std::memory_order_relaxed);
 
         return true;
+    }
+
+    bool HasRecentOriginalLineProgress()
+    {
+        const ULONGLONG lastSeen =
+            OriginalLineLastSeen.load(std::memory_order_relaxed);
+
+        return lastSeen != 0 &&
+            GetTickCount64() - lastSeen <= ORIGINAL_BAR_TIMEOUT_MS;
     }
 
     float GetOriginalLineProgress()
@@ -873,13 +887,13 @@ namespace TrickHUD
         TrickQualityTime = now;
     }
 
-    void CaptureSanAnSkateasText(
+    bool CaptureSanAnSkateasText(
         float x,
         float y,
         const char* text)
     {
         if (!text || !*text)
-            return;
+            return false;
 
         float referenceX = 0.0f;
         float referenceY = 0.0f;
@@ -893,14 +907,14 @@ namespace TrickHUD
             referenceY <= 1000.0f)
         {
             CaptureQuality("BAIL");
-            return;
+            return true;
         }
 
         if (IsNear(referenceX, 1847.679f, 12.0f))
         {
             if (IsNear(referenceY, 231.429f, 10.0f) &&
                 _stricmp(text, "SCORE") == 0)
-                return;
+                return true;
 
             if (IsNear(referenceY, 258.911f, 10.0f))
             {
@@ -913,7 +927,7 @@ namespace TrickHUD
                     );
                 }
 
-                return;
+                return true;
             }
         }
 
@@ -921,14 +935,14 @@ namespace TrickHUD
             IsNear(referenceY, 858.214f, 12.0f))
         {
             AddCapturedTrick(text);
-            return;
+            return true;
         }
 
         if (IsNear(referenceX, 960.0f, 12.0f) &&
             IsNear(referenceY, 906.429f, 12.0f))
         {
             CaptureComboText(text);
-            return;
+            return true;
         }
 
         if (IsNear(referenceX, 960.0f, 35.0f) &&
@@ -943,7 +957,7 @@ namespace TrickHUD
             );
 
             TrickPopupTime = GetTickCount64();
-            return;
+            return true;
         }
 
         if (IsNear(referenceX, 1021.0f, 35.0f) &&
@@ -953,21 +967,23 @@ namespace TrickHUD
             if (_stricmp(text, "Clean") == 0)
             {
                 CaptureQuality("Clean");
-                return;
+                return true;
             }
 
             if (_stricmp(text, "Okay") == 0)
             {
                 CaptureQuality("Okay");
-                return;
+                return true;
             }
 
             if (_stricmp(text, "Sketchy") == 0)
             {
                 CaptureQuality("Sketchy");
-                return;
+                return true;
             }
         }
+
+        return false;
     }
 
     // --------------------------------------------------------
@@ -1541,6 +1557,7 @@ namespace TrickHUD
         if (!EnsureRingTexture(device))
             return;
 
+        const bool hasLiveProgress = HasRecentOriginalLineProgress();
         const float progress = GetOriginalLineProgress();
 
         const float size = RING_SIZE;
@@ -1581,7 +1598,8 @@ namespace TrickHUD
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        DrawMultiplierProgressBar(device, x, y, size, progress);
+        if (hasLiveProgress)
+            DrawMultiplierProgressBar(device, x, y, size, progress);
     }
 
     // --------------------------------------------------------
@@ -1857,8 +1875,12 @@ namespace TrickHUD
         {
             LogProcessCurrentString(print, x, y, text);
 
-            if (print)
-                CaptureSanAnSkateasText(x, y, text);
+            if (print && CaptureSanAnSkateasText(x, y, text))
+            {
+                // The recognized SanAnSkateas text is redrawn by our HUD.
+                // Do not let the original label or its score/popup remain.
+                return 0;
+            }
         }
 
         if (OriginalProcessCurrentString)

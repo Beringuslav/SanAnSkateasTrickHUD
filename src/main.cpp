@@ -24,6 +24,8 @@ static_assert(sizeof(void*) == 4,
 
 namespace TrickHUD
 {
+    void UpdateSkateSession();
+
     using EndSceneFunction = HRESULT(WINAPI*)(IDirect3DDevice9*);
     using DrawPrimitiveUPFunction =
         HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE,

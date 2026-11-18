@@ -1463,6 +1463,74 @@ namespace TrickHUD
         );
     }
 
+    void DrawSolidQuad(
+        IDirect3DDevice9* device,
+        float x,
+        float y,
+        float width,
+        float height,
+        D3DCOLOR color)
+    {
+        if (!device || width <= 0.0f || height <= 0.0f)
+            return;
+
+        const Vertex vertices[4] =
+        {
+            { x,          y,           0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x + width,  y,           0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x,          y + height,  0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x + width,  y + height,  0.0f, 1.0f, color, 0.0f, 0.0f }
+        };
+
+        device->SetTexture(0, nullptr);
+        device->DrawPrimitiveUP(
+            D3DPT_TRIANGLESTRIP,
+            2,
+            vertices,
+            sizeof(Vertex)
+        );
+    }
+
+    void DrawMultiplierProgressBar(
+        IDirect3DDevice9* device,
+        float ringX,
+        float ringY,
+        float ringSize,
+        float progress)
+    {
+        if (!device)
+            return;
+
+        // A compact horizontal bar, centered inside the ring.
+        const float barWidth = ringSize * 0.52f;
+        const float barHeight = (std::max)(3.0f, ringSize * 0.026f);
+        const float barX = ringX + (ringSize - barWidth) * 0.5f;
+        const float barY = ringY + ringSize * 0.61f;
+
+        DrawSolidQuad(
+            device,
+            barX,
+            barY,
+            barWidth,
+            barHeight,
+            D3DCOLOR_ARGB(210, 12, 35, 18)
+        );
+
+        progress = (std::clamp)(progress, 0.0f, 1.0f);
+
+        if (progress > 0.0f)
+        {
+            DrawSolidQuad(
+                device,
+                barX,
+                barY,
+                barWidth * progress,
+                barHeight,
+                D3D_COLOR_GROVE
+            );
+        }
+    }
+
     void DrawTestRing(
         IDirect3DDevice9* device,
         const D3DVIEWPORT9& viewport)
@@ -1495,18 +1563,6 @@ namespace TrickHUD
             D3DCOLOR_ARGB(210, 18, 82, 34)
         );
 
-        if (progress > 0.0f)
-        {
-            DrawProgressWedge(
-                device,
-                x,
-                y,
-                size,
-                progress,
-                D3D_COLOR_GROVE
-            );
-        }
-
         device->SetTexture(0, nullptr);
 
         device->SetTextureStageState(
@@ -1525,7 +1581,7 @@ namespace TrickHUD
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        DrawProgressRipple(device, x, y, size, progress);
+        DrawMultiplierProgressBar(device, x, y, size, progress);
     }
 
     // --------------------------------------------------------
@@ -1760,7 +1816,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickQuality,
                 ringCenterX,
-                ringBottomY - 32.0f * hudScaleY,
+                ringBottomY - 20.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.57f,
@@ -1949,12 +2005,8 @@ namespace TrickHUD
     HMODULE XInputModule = nullptr;
     XInputGetStateFunction XInputGetStateProc = nullptr;
 
-    bool PreviousJState = false;
     bool InputWasForeground = false;
 
-    ULONGLONG LastKeyboardToggleTime = 0;
-
-    constexpr ULONGLONG KEYBOARD_TOGGLE_DEBOUNCE_MS = 300;
     constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
 
     struct ControllerInputState
@@ -2026,9 +2078,6 @@ namespace TrickHUD
 
     void SynchronizeInputStates()
     {
-        PreviousJState =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
         for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
             ControllerInputState& controller = ControllerStates[i];
@@ -2050,30 +2099,6 @@ namespace TrickHUD
             controller.rightStickHeld =
                 (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
         }
-    }
-
-    bool PollKeyboardToggle()
-    {
-        const bool held =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
-        const bool pressed = held && !PreviousJState;
-        PreviousJState = held;
-
-        if (!pressed)
-            return false;
-
-        const ULONGLONG now = GetTickCount64();
-
-        if (LastKeyboardToggleTime != 0 &&
-            now - LastKeyboardToggleTime <
-            KEYBOARD_TOGGLE_DEBOUNCE_MS)
-        {
-            return false;
-        }
-
-        LastKeyboardToggleTime = now;
-        return true;
     }
 
     bool PollControllerToggle()
@@ -2157,8 +2182,6 @@ namespace TrickHUD
 
     void ResetInputStates()
     {
-        PreviousJState = false;
-        LastKeyboardToggleTime = 0;
         ControllerStates = {};
     }
 
@@ -2216,10 +2239,7 @@ namespace TrickHUD
             return;
         }
 
-        bool keyboardToggle = PollKeyboardToggle();
-        bool controllerToggle = PollControllerToggle();
-
-        if (keyboardToggle || controllerToggle)
+        if (PollControllerToggle())
             ToggleSkateSession();
     }
 

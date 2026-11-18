@@ -844,8 +844,6 @@ namespace TrickHUD
 
         const ULONGLONG now = GetTickCount64();
 
-        // Keep BAIL visible instead of allowing another quality
-        // capture to overwrite it immediately.
         if (_stricmp(CapturedTrickQuality, "BAIL") == 0 &&
             _stricmp(quality, "BAIL") != 0 &&
             TrickQualityTime != 0 &&
@@ -876,9 +874,6 @@ namespace TrickHUD
 
         GetReferenceCoordinates(x, y, referenceX, referenceY);
 
-        // Detect BAIL independently of the exact original text
-        // position. The original HUD may place it differently
-        // depending on the failed trick animation.
         if (_stricmp(text, "BAIL") == 0 &&
             referenceX >= 800.0f &&
             referenceX <= 1120.0f &&
@@ -1594,6 +1589,10 @@ namespace TrickHUD
         return COLOR_WHITE;
     }
 
+    // --------------------------------------------------------
+    // Draw HUD text
+    // --------------------------------------------------------
+
     void QueueTestHUDText()
     {
         if (!SkateSessionVisible || !HasLastViewport)
@@ -1631,11 +1630,10 @@ namespace TrickHUD
         const float ringCenterX = ringX + RING_SIZE * 0.5f;
         const float ringCenterY = ringY + RING_SIZE * 0.5f;
 
-        // Scale vertical offsets to the current viewport height.
         const float hudScaleY = viewportHeight / 1080.0f;
-
         const float ringBottomY = ringY + RING_SIZE;
 
+        // Multiplier inside the ring.
         if (CapturedMultiplier[0] != '\0')
         {
             QueueNativeText(
@@ -1651,6 +1649,7 @@ namespace TrickHUD
             );
         }
 
+        // Total score above the ring.
         if (CapturedTotalScore[0] != '\0')
         {
             QueueNativeText(
@@ -1678,6 +1677,7 @@ namespace TrickHUD
             );
         }
 
+        // Trick history.
         float trickRight = ringX - TRICK_LIST_GAP;
 
         int visibleTricks = 0;
@@ -1729,23 +1729,9 @@ namespace TrickHUD
             }
         }
 
-        if (CapturedTrickPopup[0] != '\0' &&
-            TrickPopupTime != 0 &&
-            now - TrickPopupTime <= TRICK_POPUP_DURATION_MS)
-        {
-            QueueNativeText(
-                CapturedTrickPopup,
-                ringCenterX,
-                ringBottomY + 12.0f * hudScaleY,
-                viewportWidth,
-                viewportHeight,
-                0.72f,
-                1.38f,
-                GetCapturedQualityColor(),
-                true
-            );
-        }
-
+        // Trick quality: CLEAN / OKAY / SKETCHY / BAIL.
+        // The old CapturedTrickPopup is deliberately not drawn:
+        // it was displaying the same points a second time.
         if (CapturedTrickQuality[0] != '\0' &&
             TrickQualityTime != 0 &&
             now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
@@ -1753,7 +1739,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickQuality,
                 ringCenterX,
-                ringBottomY + 15.0f * hudScaleY,
+                ringBottomY + 8.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.57f,
@@ -1763,12 +1749,13 @@ namespace TrickHUD
             );
         }
 
+        // Combo points: displayed only once, below the quality text.
         if (CapturedComboPoints[0] != '\0')
         {
             QueueNativeText(
                 CapturedComboPoints,
                 ringCenterX,
-                ringBottomY + 40.0f * hudScaleY,
+                ringBottomY + 48.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.84f,

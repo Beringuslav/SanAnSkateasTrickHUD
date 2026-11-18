@@ -1,3 +1,4 @@
+
 #include <Windows.h>
 #include <Xinput.h>
 #include <d3d9.h>
@@ -670,6 +671,9 @@ namespace TrickHUD
         );
     }
 
+    // Captures the multiplier exactly as it appears in the original
+    // SanAnSkateas HUD text. It does not change the original x/X,
+    // decimal separator, or numeric representation.
     void CaptureComboText(const char* text)
     {
         if (!text || !*text)
@@ -679,47 +683,112 @@ namespace TrickHUD
         CopyCapturedText(buffer, sizeof(buffer), text);
 
         char* multiplierPosition = nullptr;
+        char* multiplierEnd = nullptr;
 
-        for (char* current = buffer; *current; ++current)
+        const size_t textLength = strlen(buffer);
+
+        for (size_t i = 0; i < textLength; ++i)
         {
-            if ((*current == 'x' || *current == 'X') &&
-                current[1] != '\0')
+            if (buffer[i] != 'x' && buffer[i] != 'X')
+                continue;
+
+            size_t numberStart = i + 1;
+            size_t numberEnd = numberStart;
+
+            bool foundDigit = false;
+            bool foundDecimal = false;
+
+            while (numberEnd < textLength)
             {
-                multiplierPosition = current;
+                const char character = buffer[numberEnd];
+
+                if (character >= '0' && character <= '9')
+                {
+                    foundDigit = true;
+                    ++numberEnd;
+                    continue;
+                }
+
+                if ((character == '.' || character == ',') &&
+                    !foundDecimal)
+                {
+                    foundDecimal = true;
+                    ++numberEnd;
+                    continue;
+                }
+
                 break;
             }
-        }
 
-        CapturedMultiplier[0] = '\0';
+            if (!foundDigit)
+                continue;
 
-        if (multiplierPosition)
-        {
-            char* multiplierText = multiplierPosition;
+            // The multiplier must end at the end of the captured
+            // string or be followed only by whitespace.
+            size_t trailingPosition = numberEnd;
 
-            while (multiplierText > buffer &&
-                (multiplierText[-1] == ' ' ||
-                    multiplierText[-1] == '\t'))
-                --multiplierText;
-
-            char normalizedMultiplier[32]{};
-
-            if (*multiplierText == 'x' || *multiplierText == 'X')
+            while (trailingPosition < textLength &&
+                (buffer[trailingPosition] == ' ' ||
+                    buffer[trailingPosition] == '\t'))
             {
-                sprintf_s(
-                    normalizedMultiplier,
-                    sizeof(normalizedMultiplier),
-                    "X%s",
-                    multiplierText + 1
-                );
-
-                CopyCapturedText(
-                    CapturedMultiplier,
-                    sizeof(CapturedMultiplier),
-                    normalizedMultiplier
-                );
+                ++trailingPosition;
             }
 
-            *multiplierText = '\0';
+            if (trailingPosition != textLength)
+                continue;
+
+            multiplierPosition = &buffer[i];
+
+            // If the original text contains "1x5", include the
+            // digit before x. If it contains "x1.5", start at x.
+            if (i > 0 &&
+                buffer[i - 1] >= '0' &&
+                buffer[i - 1] <= '9')
+            {
+                size_t prefixStart = i;
+
+                while (prefixStart > 0)
+                {
+                    const char previous = buffer[prefixStart - 1];
+
+                    if ((previous >= '0' && previous <= '9') ||
+                        previous == '.' ||
+                        previous == ',')
+                    {
+                        --prefixStart;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                multiplierPosition = &buffer[prefixStart];
+            }
+
+            multiplierEnd = &buffer[numberEnd];
+            break;
+        }
+
+        if (multiplierPosition && multiplierEnd)
+        {
+            const size_t multiplierLength =
+                static_cast<size_t>(multiplierEnd - multiplierPosition);
+
+            const size_t copyLength =
+                (std::min)(multiplierLength, sizeof(CapturedMultiplier) - 1);
+
+            memcpy(
+                CapturedMultiplier,
+                multiplierPosition,
+                copyLength
+            );
+
+            CapturedMultiplier[copyLength] = '\0';
+
+            // Remove the multiplier from the combo-points text,
+            // without modifying the captured original multiplier.
+            *multiplierPosition = '\0';
         }
 
         size_t length = strlen(buffer);
@@ -727,7 +796,9 @@ namespace TrickHUD
         while (length > 0 &&
             (buffer[length - 1] == ' ' ||
                 buffer[length - 1] == '\t'))
+        {
             buffer[--length] = '\0';
+        }
 
         CopyCapturedText(
             CapturedComboPoints,

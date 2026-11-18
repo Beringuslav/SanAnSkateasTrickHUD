@@ -161,10 +161,12 @@ namespace TrickHUD
 
         const auto isGreen = [](int r, int g, int b, int a)
         {
-            return r >= 48 && r <= 80 &&
-                g >= 175 && g <= 220 &&
-                b >= 65 && b <= 105 &&
-                a >= 160;
+            // Accept a wider range of green shades while still requiring
+            // green to dominate the red and blue channels clearly.
+            return a >= 128 &&
+                g >= 120 &&
+                g > r * 1.40 &&
+                g > b * 1.20;
         };
 
         const bool rgba =
@@ -174,6 +176,28 @@ namespace TrickHUD
             isGreen(bytes[2], bytes[1], bytes[0], bytes[3]);
 
         return rgba || bgra;
+    }
+
+    // --------------------------------------------------------
+    // GTA SA 1.0 US pause and frontend-menu state
+    // --------------------------------------------------------
+
+    constexpr DWORD ADDRESS_TIMER_CODE_PAUSE = 0xB7CB48;
+    constexpr DWORD ADDRESS_TIMER_USER_PAUSE = 0xB7CB49;
+    constexpr DWORD ADDRESS_FRONTEND_MENU_ACTIVE = 0xBA67A4;
+
+    bool IsGamePaused()
+    {
+        const BYTE codePause =
+            *reinterpret_cast<volatile BYTE*>(ADDRESS_TIMER_CODE_PAUSE);
+
+        const BYTE userPause =
+            *reinterpret_cast<volatile BYTE*>(ADDRESS_TIMER_USER_PAUSE);
+
+        const BYTE menuActive =
+            *reinterpret_cast<volatile BYTE*>(ADDRESS_FRONTEND_MENU_ACTIVE);
+
+        return codePause != 0 || userPause != 0 || menuActive != 0;
     }
 
     bool IsFiniteCoordinate(float value)
@@ -189,6 +213,7 @@ namespace TrickHUD
         UINT stride)
     {
         if (!SkateSessionVisible ||
+            IsGamePaused() ||
             DrawingOwnHUD ||
             !data ||
             !HasLastViewport)
@@ -196,16 +221,25 @@ namespace TrickHUD
             return false;
         }
 
-        if (primitiveCount != 2 || stride < 20 || stride > 128)
+        if (primitiveCount == 0 ||
+            primitiveCount > 8 ||
+            stride < 20 ||
+            stride > 128)
+        {
             return false;
+        }
 
         UINT vertexCount = 0;
 
         if (primitiveType == D3DPT_TRIANGLELIST)
-            vertexCount = 6;
-        else if (primitiveType == D3DPT_TRIANGLESTRIP)
-            vertexCount = 4;
+            vertexCount = primitiveCount * 3;
+        else if (primitiveType == D3DPT_TRIANGLESTRIP ||
+            primitiveType == D3DPT_TRIANGLEFAN)
+            vertexCount = primitiveCount + 2;
         else
+            return false;
+
+        if (vertexCount < 3 || vertexCount > 32)
             return false;
 
         const float viewportHeight =
@@ -217,43 +251,29 @@ namespace TrickHUD
         if (viewportHeight <= 0.0f || viewportWidth <= 0.0f)
             return false;
 
-        const float scale =
-            viewportHeight / ORIGINAL_BAR_REFERENCE_HEIGHT;
+        const float scale = viewportHeight / 448.0f;
 
-        const float expectedLeft =
+        const float expectedCenterX =
             static_cast<float>(LastViewport.X) +
-            viewportWidth * 0.5f -
-            ORIGINAL_BAR_HALF_WIDTH * scale;
+            viewportWidth * 0.5f;
 
-        const float expectedY =
+        const float expectedCenterY =
             static_cast<float>(LastViewport.Y) +
             viewportHeight -
-            ORIGINAL_BAR_BOTTOM_OFFSET * scale;
-
-        const float expectedFullWidth =
-            ORIGINAL_BAR_HALF_WIDTH * 2.0f * scale;
-
-        const float expectedHeight =
-            ORIGINAL_BAR_HEIGHT * scale;
-
-        const float positionTolerance =
-            (std::max)(ORIGINAL_BAR_POSITION_TOLERANCE,
-                ORIGINAL_BAR_POSITION_TOLERANCE * scale);
-
-        const float sizeTolerance =
-            (std::max)(ORIGINAL_BAR_SIZE_TOLERANCE,
-                ORIGINAL_BAR_SIZE_TOLERANCE * scale);
+            46.0f * scale;
 
         const unsigned char* bytes =
             static_cast<const unsigned char*>(data);
 
         bool matchingColorFound = false;
 
+        // The diffuse color can appear at different offsets depending on
+        // the vertex format used by the caller.
         for (UINT colorOffset = 12;
             colorOffset + sizeof(DWORD) <= stride;
             colorOffset += 4)
         {
-            bool allVerticesMatch = true;
+            UINT matchingVertices = 0;
 
             for (UINT i = 0; i < vertexCount; ++i)
             {
@@ -265,14 +285,14 @@ namespace TrickHUD
                     sizeof(DWORD)
                 );
 
-                if (!IsOriginalBarColor(color))
-                {
-                    allVerticesMatch = false;
-                    break;
-                }
+                if (IsOriginalBarColor(color))
+                    ++matchingVertices;
             }
 
-            if (allVerticesMatch)
+            const UINT requiredMatches =
+                (vertexCount * 3 + 3) / 4;
+
+            if (matchingVertices >= requiredMatches)
             {
                 matchingColorFound = true;
                 break;
@@ -310,38 +330,30 @@ namespace TrickHUD
         const float width = maxX - minX;
         const float height = maxY - minY;
 
-        if (width <= 0.0f || height <= 0.0f)
+        if (width < 2.5f || height <= 0.0f)
             return false;
 
-        const float expectedRight =
-            expectedLeft + expectedFullWidth;
+        // A multiplier progress bar is a short, thin horizontal element
+        // around the lower center of the game viewport.
+        const float centerX = (minX + maxX) * 0.5f;
+        const float centerY = (minY + maxY) * 0.5f;
 
-        const float expectedCenter =
-            expectedLeft + expectedFullWidth * 0.5f;
+        const float maxWidth = 220.0f * scale;
+        const float maxHeight = 12.0f * scale;
+        const float centerXTolerance = 160.0f * scale;
+        const float centerYTolerance = 42.0f * scale;
 
-        const float actualCenter =
-            (minX + maxX) * 0.5f;
-
-        const bool leftAnchored =
-            std::fabs(minX - expectedLeft) <= positionTolerance;
-
-        const bool rightAnchored =
-            std::fabs(maxX - expectedRight) <= positionTolerance;
-
-        const bool centerAnchored =
-            std::fabs(actualCenter - expectedCenter) <= positionTolerance;
-
-        if (!leftAnchored && !rightAnchored && !centerAnchored)
+        if (width > maxWidth || height > maxHeight)
             return false;
 
-        if (std::fabs(minY - expectedY) > positionTolerance)
+        if (std::fabs(centerX - expectedCenterX) > centerXTolerance)
             return false;
 
-        if (std::fabs(height - expectedHeight) > sizeTolerance)
+        if (std::fabs(centerY - expectedCenterY) > centerYTolerance)
             return false;
 
-        if (width > expectedFullWidth + sizeTolerance)
-            return false;
+        // The original bar's full reference width is 140 pixels at 448p.
+        const float expectedFullWidth = 140.0f * scale;
 
         const float progress = (std::clamp)(
             width / expectedFullWidth,
@@ -979,7 +991,8 @@ namespace TrickHUD
     IDirect3DTexture9* RingTexture = nullptr;
     IDirect3DDevice9* TextureDevice = nullptr;
 
-    bool RingTextureLoadAttempted = false;
+    ULONGLONG NextRingTextureRetryAt = 0;
+    constexpr ULONGLONG RING_TEXTURE_RETRY_INTERVAL_MS = 1500;
 
     std::wstring GetTexturePath()
     {
@@ -1183,7 +1196,7 @@ namespace TrickHUD
 
         RingTexture = texture;
         TextureDevice = device;
-        RingTextureLoadAttempted = true;
+        NextRingTextureRetryAt = 0;
 
         char message[256]{};
 
@@ -1216,10 +1229,18 @@ namespace TrickHUD
             TextureDevice = nullptr;
         }
 
-        if (RingTextureLoadAttempted)
-            return false;
+        const ULONGLONG now = GetTickCount64();
 
-        RingTextureLoadAttempted = true;
+        if (NextRingTextureRetryAt != 0 &&
+            now < NextRingTextureRetryAt)
+        {
+            return false;
+        }
+
+        // Set the next retry time before attempting the load. A successful
+        // load clears it in CreateRingTexture(); failures are retried later.
+        NextRingTextureRetryAt =
+            now + RING_TEXTURE_RETRY_INTERVAL_MS;
 
         return CreateRingTexture(device);
     }
@@ -1442,6 +1463,74 @@ namespace TrickHUD
         );
     }
 
+    void DrawSolidQuad(
+        IDirect3DDevice9* device,
+        float x,
+        float y,
+        float width,
+        float height,
+        D3DCOLOR color)
+    {
+        if (!device || width <= 0.0f || height <= 0.0f)
+            return;
+
+        const Vertex vertices[4] =
+        {
+            { x,          y,           0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x + width,  y,           0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x,          y + height,  0.0f, 1.0f, color, 0.0f, 0.0f },
+            { x + width,  y + height,  0.0f, 1.0f, color, 0.0f, 0.0f }
+        };
+
+        device->SetTexture(0, nullptr);
+        device->DrawPrimitiveUP(
+            D3DPT_TRIANGLESTRIP,
+            2,
+            vertices,
+            sizeof(Vertex)
+        );
+    }
+
+    void DrawMultiplierProgressBar(
+        IDirect3DDevice9* device,
+        float ringX,
+        float ringY,
+        float ringSize,
+        float progress)
+    {
+        if (!device)
+            return;
+
+        // A compact horizontal bar, centered inside the ring.
+        const float barWidth = ringSize * 0.52f;
+        const float barHeight = (std::max)(3.0f, ringSize * 0.026f);
+        const float barX = ringX + (ringSize - barWidth) * 0.5f;
+        const float barY = ringY + ringSize * 0.61f;
+
+        DrawSolidQuad(
+            device,
+            barX,
+            barY,
+            barWidth,
+            barHeight,
+            D3DCOLOR_ARGB(210, 12, 35, 18)
+        );
+
+        progress = (std::clamp)(progress, 0.0f, 1.0f);
+
+        if (progress > 0.0f)
+        {
+            DrawSolidQuad(
+                device,
+                barX,
+                barY,
+                barWidth * progress,
+                barHeight,
+                D3D_COLOR_GROVE
+            );
+        }
+    }
+
     void DrawTestRing(
         IDirect3DDevice9* device,
         const D3DVIEWPORT9& viewport)
@@ -1474,18 +1563,6 @@ namespace TrickHUD
             D3DCOLOR_ARGB(210, 18, 82, 34)
         );
 
-        if (progress > 0.0f)
-        {
-            DrawProgressWedge(
-                device,
-                x,
-                y,
-                size,
-                progress,
-                D3D_COLOR_GROVE
-            );
-        }
-
         device->SetTexture(0, nullptr);
 
         device->SetTextureStageState(
@@ -1504,7 +1581,7 @@ namespace TrickHUD
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        DrawProgressRipple(device, x, y, size, progress);
+        DrawMultiplierProgressBar(device, x, y, size, progress);
     }
 
     // --------------------------------------------------------
@@ -1739,7 +1816,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedTrickQuality,
                 ringCenterX,
-                ringBottomY + 8.0f * hudScaleY,
+                ringBottomY - 20.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.57f,
@@ -1755,7 +1832,7 @@ namespace TrickHUD
             QueueNativeText(
                 CapturedComboPoints,
                 ringCenterX,
-                ringBottomY + 48.0f * hudScaleY,
+                ringBottomY + 8.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.84f,
@@ -1776,7 +1853,7 @@ namespace TrickHUD
         float y,
         const char* text)
     {
-        if (!WritingOwnText && SkateSessionVisible)
+        if (!WritingOwnText && SkateSessionVisible && !IsGamePaused())
         {
             LogProcessCurrentString(print, x, y, text);
 
@@ -1800,7 +1877,8 @@ namespace TrickHUD
 
     void __cdecl HookDrawFonts()
     {
-        QueueTestHUDText();
+        if (!IsGamePaused())
+            QueueTestHUDText();
 
         if (OriginalDrawFonts)
             OriginalDrawFonts();
@@ -1817,14 +1895,18 @@ namespace TrickHUD
         const void* data,
         UINT stride)
     {
-        if (!DrawingOwnHUD)
-        {
+        if (!DrawingOwnHUD &&
             TryCaptureOriginalBar(
                 primitiveType,
                 primitiveCount,
                 data,
                 stride
-            );
+            ))
+        {
+            // This draw call is the recognized original green progress fill.
+            // Its progress is now represented by our ring, so do not draw it
+            // again in the original position.
+            return D3D_OK;
         }
 
         if (OriginalDrawPrimitiveUP)
@@ -1847,7 +1929,7 @@ namespace TrickHUD
 
     void DrawTestHUD(IDirect3DDevice9* device)
     {
-        if (!device || !SkateSessionVisible)
+        if (!device || !SkateSessionVisible || IsGamePaused())
             return;
 
         D3DVIEWPORT9 viewport{};
@@ -1923,12 +2005,8 @@ namespace TrickHUD
     HMODULE XInputModule = nullptr;
     XInputGetStateFunction XInputGetStateProc = nullptr;
 
-    bool PreviousJState = false;
     bool InputWasForeground = false;
 
-    ULONGLONG LastKeyboardToggleTime = 0;
-
-    constexpr ULONGLONG KEYBOARD_TOGGLE_DEBOUNCE_MS = 300;
     constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
 
     struct ControllerInputState
@@ -2000,9 +2078,6 @@ namespace TrickHUD
 
     void SynchronizeInputStates()
     {
-        PreviousJState =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
         for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
             ControllerInputState& controller = ControllerStates[i];
@@ -2024,30 +2099,6 @@ namespace TrickHUD
             controller.rightStickHeld =
                 (buttons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0;
         }
-    }
-
-    bool PollKeyboardToggle()
-    {
-        const bool held =
-            (GetAsyncKeyState('J') & 0x8000) != 0;
-
-        const bool pressed = held && !PreviousJState;
-        PreviousJState = held;
-
-        if (!pressed)
-            return false;
-
-        const ULONGLONG now = GetTickCount64();
-
-        if (LastKeyboardToggleTime != 0 &&
-            now - LastKeyboardToggleTime <
-            KEYBOARD_TOGGLE_DEBOUNCE_MS)
-        {
-            return false;
-        }
-
-        LastKeyboardToggleTime = now;
-        return true;
     }
 
     bool PollControllerToggle()
@@ -2131,8 +2182,6 @@ namespace TrickHUD
 
     void ResetInputStates()
     {
-        PreviousJState = false;
-        LastKeyboardToggleTime = 0;
         ControllerStates = {};
     }
 
@@ -2184,10 +2233,13 @@ namespace TrickHUD
             return;
         }
 
-        bool keyboardToggle = PollKeyboardToggle();
-        bool controllerToggle = PollControllerToggle();
+        if (IsGamePaused())
+        {
+            SynchronizeInputStates();
+            return;
+        }
 
-        if (keyboardToggle || controllerToggle)
+        if (PollControllerToggle())
             ToggleSkateSession();
     }
 

@@ -161,12 +161,12 @@ namespace TrickHUD
 
         const auto isGreen = [](int r, int g, int b, int a)
         {
-            // Accept a wider range of green shades while still requiring
-            // green to dominate the red and blue channels clearly.
-            return a >= 128 &&
-                g >= 120 &&
-                g > r * 1.40 &&
-                g > b * 1.20;
+            // SanAnSkateas uses green for the multiplier fill and may draw
+            // its pulse/glow with a much lower alpha value.
+            return a >= 12 &&
+                g >= 35 &&
+                g > r * 1.12 &&
+                g > b * 1.04;
         };
 
         const bool rgba =
@@ -222,7 +222,7 @@ namespace TrickHUD
         }
 
         if (primitiveCount == 0 ||
-            primitiveCount > 8 ||
+            primitiveCount > 12 ||
             stride < 20 ||
             stride > 128)
         {
@@ -239,12 +239,11 @@ namespace TrickHUD
         else
             return false;
 
-        if (vertexCount < 3 || vertexCount > 32)
+        if (vertexCount < 3 || vertexCount > 40)
             return false;
 
         const float viewportHeight =
             static_cast<float>(LastViewport.Height);
-
         const float viewportWidth =
             static_cast<float>(LastViewport.Width);
 
@@ -252,55 +251,15 @@ namespace TrickHUD
             return false;
 
         const float scale = viewportHeight / 448.0f;
-
         const float expectedCenterX =
-            static_cast<float>(LastViewport.X) +
-            viewportWidth * 0.5f;
-
+            static_cast<float>(LastViewport.X) + viewportWidth * 0.5f;
+        const float viewportBottom =
+            static_cast<float>(LastViewport.Y + LastViewport.Height);
         const float expectedCenterY =
-            static_cast<float>(LastViewport.Y) +
-            viewportHeight -
-            46.0f * scale;
+            viewportBottom - ORIGINAL_BAR_BOTTOM_OFFSET * scale;
 
         const unsigned char* bytes =
             static_cast<const unsigned char*>(data);
-
-        bool matchingColorFound = false;
-
-        // The diffuse color can appear at different offsets depending on
-        // the vertex format used by the caller.
-        for (UINT colorOffset = 12;
-            colorOffset + sizeof(DWORD) <= stride;
-            colorOffset += 4)
-        {
-            UINT matchingVertices = 0;
-
-            for (UINT i = 0; i < vertexCount; ++i)
-            {
-                DWORD color = 0;
-
-                memcpy(
-                    &color,
-                    bytes + i * stride + colorOffset,
-                    sizeof(DWORD)
-                );
-
-                if (IsOriginalBarColor(color))
-                    ++matchingVertices;
-            }
-
-            const UINT requiredMatches =
-                (vertexCount * 3 + 3) / 4;
-
-            if (matchingVertices >= requiredMatches)
-            {
-                matchingColorFound = true;
-                break;
-            }
-        }
-
-        if (!matchingColorFound)
-            return false;
 
         float minX = 100000.0f;
         float minY = 100000.0f;
@@ -315,11 +274,8 @@ namespace TrickHUD
             memcpy(&x, bytes + i * stride, sizeof(float));
             memcpy(&y, bytes + i * stride + sizeof(float), sizeof(float));
 
-            if (!IsFiniteCoordinate(x) ||
-                !IsFiniteCoordinate(y))
-            {
+            if (!IsFiniteCoordinate(x) || !IsFiniteCoordinate(y))
                 return false;
-            }
 
             minX = (std::min)(minX, x);
             minY = (std::min)(minY, y);
@@ -329,37 +285,63 @@ namespace TrickHUD
 
         const float width = maxX - minX;
         const float height = maxY - minY;
-
-        if (width < 1.0f || height <= 0.0f)
+        if (width < 8.0f * scale || height <= 0.0f)
             return false;
 
-        // SanAnSkateas may submit the bar with slightly different geometry
-        // depending on resolution and progress. Identify a small green,
-        // horizontal primitive in the lower central HUD area instead of
-        // requiring one exact pixel position.
         const float centerX = (minX + maxX) * 0.5f;
         const float centerY = (minY + maxY) * 0.5f;
-        const float viewportBottom =
-            static_cast<float>(LastViewport.Y + LastViewport.Height);
 
-        const float maxWidth = 300.0f * scale;
-        const float maxHeight = 24.0f * scale;
-        const float centerXTolerance = 280.0f * scale;
-        const float lowerAreaTop = viewportBottom - 190.0f * scale;
-        const float lowerAreaBottom = viewportBottom - 8.0f * scale;
+        // Keep recognition tied to the original SanAnSkateas meter position:
+        // horizontally centered, very close to the bottom edge, and thin.
+        // This is deliberately much narrower than the previous lower-screen
+        // search area to avoid swallowing unrelated HUD geometry.
+        if (width > 260.0f * scale ||
+            height > 28.0f * scale ||
+            std::fabs(centerX - expectedCenterX) > 145.0f * scale ||
+            std::fabs(centerY - expectedCenterY) > 30.0f * scale)
+        {
+            return false;
+        }
 
-        if (width > maxWidth || height > maxHeight)
+        // Vertex color is commonly at byte 16 for XYZRHW+DIFFUSE vertices,
+        // but accept the alternate layouts used by simple 2D primitives.
+        bool matchingColorFound = false;
+        const UINT firstColorOffset = (stride >= 20) ? 12 : 12;
+
+        for (UINT colorOffset = firstColorOffset;
+            colorOffset + sizeof(DWORD) <= stride;
+            colorOffset += 4)
+        {
+            UINT matchingVertices = 0;
+
+            for (UINT i = 0; i < vertexCount; ++i)
+            {
+                DWORD color = 0;
+                memcpy(
+                    &color,
+                    bytes + i * stride + colorOffset,
+                    sizeof(DWORD)
+                );
+
+                if (IsOriginalBarColor(color))
+                    ++matchingVertices;
+            }
+
+            // Some draw calls include duplicated/unused vertices, so a
+            // simple majority is sufficient after the strict position test.
+            if (matchingVertices * 2 >= vertexCount)
+            {
+                matchingColorFound = true;
+                break;
+            }
+        }
+
+        if (!matchingColorFound)
             return false;
 
-        if (std::fabs(centerX - expectedCenterX) > centerXTolerance)
-            return false;
-
-        if (centerY < lowerAreaTop || centerY > lowerAreaBottom)
-            return false;
-
-        // Full original width at the reference resolution is about 140 px.
-        const float expectedFullWidth = 140.0f * scale;
-
+        // The visible green fill is clipped horizontally as it advances.
+        // Its width therefore supplies the live progress value.
+        const float expectedFullWidth = ORIGINAL_BAR_HALF_WIDTH * 2.0f * scale;
         const float progress = (std::clamp)(
             width / expectedFullWidth,
             0.0f,
@@ -370,6 +352,85 @@ namespace TrickHUD
         OriginalLineLastSeen.store(GetTickCount64(), std::memory_order_relaxed);
 
         return true;
+    }
+
+    bool IsOriginalBarAreaPrimitive(
+        D3DPRIMITIVETYPE primitiveType,
+        UINT primitiveCount,
+        const void* data,
+        UINT stride)
+    {
+        if (!SkateSessionVisible ||
+            IsGamePaused() ||
+            DrawingOwnHUD ||
+            !data ||
+            !HasLastViewport ||
+            primitiveCount == 0 ||
+            primitiveCount > 12 ||
+            stride < 20 ||
+            stride > 128)
+        {
+            return false;
+        }
+
+        UINT vertexCount = 0;
+        if (primitiveType == D3DPT_TRIANGLELIST)
+            vertexCount = primitiveCount * 3;
+        else if (primitiveType == D3DPT_TRIANGLESTRIP ||
+            primitiveType == D3DPT_TRIANGLEFAN)
+            vertexCount = primitiveCount + 2;
+        else
+            return false;
+
+        if (vertexCount < 3 || vertexCount > 40)
+            return false;
+
+        const unsigned char* bytes =
+            static_cast<const unsigned char*>(data);
+
+        float minX = 100000.0f;
+        float minY = 100000.0f;
+        float maxX = -100000.0f;
+        float maxY = -100000.0f;
+
+        for (UINT i = 0; i < vertexCount; ++i)
+        {
+            float x = 0.0f;
+            float y = 0.0f;
+            memcpy(&x, bytes + i * stride, sizeof(float));
+            memcpy(&y, bytes + i * stride + sizeof(float), sizeof(float));
+
+            if (!IsFiniteCoordinate(x) || !IsFiniteCoordinate(y))
+                return false;
+
+            minX = (std::min)(minX, x);
+            minY = (std::min)(minY, y);
+            maxX = (std::max)(maxX, x);
+            maxY = (std::max)(maxY, y);
+        }
+
+        const float scale =
+            static_cast<float>(LastViewport.Height) / 448.0f;
+        const float centerX = (minX + maxX) * 0.5f;
+        const float centerY = (minY + maxY) * 0.5f;
+        const float width = maxX - minX;
+        const float height = maxY - minY;
+        const float expectedCenterX =
+            static_cast<float>(LastViewport.X) +
+            static_cast<float>(LastViewport.Width) * 0.5f;
+        const float expectedCenterY =
+            static_cast<float>(LastViewport.Y + LastViewport.Height) -
+            ORIGINAL_BAR_BOTTOM_OFFSET * scale;
+
+        // Suppress the meter's dark backing plate as well as its green fill.
+        // The small, centered, bottom-edge geometry signature is intentionally
+        // constrained to avoid hiding ordinary HUD elements.
+        return width >= 20.0f * scale &&
+            width <= 300.0f * scale &&
+            height > 0.0f &&
+            height <= 34.0f * scale &&
+            std::fabs(centerX - expectedCenterX) <= 150.0f * scale &&
+            std::fabs(centerY - expectedCenterY) <= 34.0f * scale;
     }
 
     bool HasRecentOriginalLineProgress()
@@ -1518,10 +1579,10 @@ namespace TrickHUD
             return;
 
         // A compact horizontal bar, centered inside the ring.
-        const float barWidth = ringSize * 0.52f;
-        const float barHeight = (std::max)(3.0f, ringSize * 0.026f);
+        const float barWidth = ringSize * 0.56f;
+        const float barHeight = (std::max)(4.0f, ringSize * 0.032f);
         const float barX = ringX + (ringSize - barWidth) * 0.5f;
-        const float barY = ringY + ringSize * 0.61f;
+        const float barY = ringY + ringSize * 0.64f;
 
         DrawSolidQuad(
             device,
@@ -1558,6 +1619,11 @@ namespace TrickHUD
             return;
 
         const bool hasLiveProgress = HasRecentOriginalLineProgress();
+        const ULONGLONG now = GetTickCount64();
+        const bool hasActiveMultiplier =
+            CapturedMultiplier[0] != '\0' &&
+            CapturedMultiplierLastSeen != 0 &&
+            now - CapturedMultiplierLastSeen <= MULTIPLIER_TIMEOUT_MS;
         const float progress = GetOriginalLineProgress();
 
         const float size = RING_SIZE;
@@ -1598,7 +1664,10 @@ namespace TrickHUD
             0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE
         );
 
-        if (hasLiveProgress)
+        // Keep the compact bar visible for the lifetime of the captured
+        // multiplier. Its fill is driven by the live width of the original
+        // SanAnSkateas green meter, captured by HookDrawPrimitiveUP.
+        if (hasLiveProgress || hasActiveMultiplier)
             DrawMultiplierProgressBar(device, x, y, size, progress);
     }
 
@@ -1917,18 +1986,29 @@ namespace TrickHUD
         const void* data,
         UINT stride)
     {
-        if (!DrawingOwnHUD &&
-            TryCaptureOriginalBar(
+        if (!DrawingOwnHUD)
+        {
+            const bool capturedFill = TryCaptureOriginalBar(
                 primitiveType,
                 primitiveCount,
                 data,
                 stride
-            ))
-        {
-            // This draw call is the recognized original green progress fill.
-            // Its progress is now represented by our ring, so do not draw it
-            // again in the original position.
-            return D3D_OK;
+            );
+
+            const bool originalBarArea = IsOriginalBarAreaPrimitive(
+                primitiveType,
+                primitiveCount,
+                data,
+                stride
+            );
+
+            if (capturedFill || originalBarArea)
+            {
+                // The green fill supplies progress to our ring. The same
+                // tightly constrained geometry area also catches the dark
+                // backing plate, preventing the original meter from showing.
+                return D3D_OK;
+            }
         }
 
         if (OriginalDrawPrimitiveUP)

@@ -57,6 +57,9 @@ namespace TrickHUD
     constexpr DWORD ADDRESS_CFONT_PROCESS_CURRENT_STRING = 0x71A220;
     constexpr DWORD ADDRESS_CFONT_PRINT_STRING = 0x71A700;
 
+    // GTA SA 1.0 US: CTimer::m_UserPause.
+    constexpr DWORD ADDRESS_TIMER_USER_PAUSE = 0xB7CB5C;
+
     struct CRGBA
     {
         unsigned char r, g, b, a;
@@ -138,6 +141,22 @@ namespace TrickHUD
     bool HasLastViewport = false;
 
     // --------------------------------------------------------
+    // Pause menu detection
+    // --------------------------------------------------------
+
+    bool IsPauseMenuActive()
+    {
+        // GTA SA sets this flag while the pause menu and its
+        // submenus, including Options, are active.
+        const volatile BYTE* userPause =
+            reinterpret_cast<const volatile BYTE*>(
+                ADDRESS_TIMER_USER_PAUSE
+            );
+
+        return *userPause != 0;
+    }
+
+    // --------------------------------------------------------
     // Original timer bar capture
     // --------------------------------------------------------
 
@@ -189,6 +208,7 @@ namespace TrickHUD
         UINT stride)
     {
         if (!SkateSessionVisible ||
+            IsPauseMenuActive() ||
             DrawingOwnHUD ||
             !data ||
             !HasLastViewport)
@@ -583,9 +603,11 @@ namespace TrickHUD
 
     ULONGLONG TrickPopupTime = 0;
     ULONGLONG TrickQualityTime = 0;
+    ULONGLONG ComboPointsTime = 0;
 
     constexpr ULONGLONG TRICK_POPUP_DURATION_MS = 1200;
     constexpr ULONGLONG TRICK_QUALITY_DURATION_MS = 2000;
+    constexpr ULONGLONG COMBO_POINTS_DURATION_MS = 1200;
 
     bool IsNear(float value, float target, float tolerance)
     {
@@ -671,6 +693,7 @@ namespace TrickHUD
 
         TrickPopupTime = 0;
         TrickQualityTime = 0;
+        ComboPointsTime = 0;
 
         for (auto& trick : CapturedTricks)
             trick[0] = '\0';
@@ -835,6 +858,11 @@ namespace TrickHUD
             sizeof(CapturedComboPoints),
             buffer
         );
+
+        if (CapturedComboPoints[0] != '\0')
+            ComboPointsTime = GetTickCount64();
+        else
+            ComboPointsTime = 0;
     }
 
     void CaptureQuality(const char* quality)
@@ -905,20 +933,8 @@ namespace TrickHUD
             }
         }
 
-        if (IsNear(referenceX, 960.0f, 12.0f) &&
-            IsNear(referenceY, 858.214f, 12.0f))
-        {
-            AddCapturedTrick(text);
-            return;
-        }
-
-        if (IsNear(referenceX, 960.0f, 12.0f) &&
-            IsNear(referenceY, 906.429f, 12.0f))
-        {
-            CaptureComboText(text);
-            return;
-        }
-
+        // Points popup must be checked before the generic trick
+        // capture so numeric popup text cannot enter trick history.
         if (IsNear(referenceX, 960.0f, 35.0f) &&
             referenceY >= 550.0f &&
             referenceY <= 900.0f &&
@@ -931,6 +947,20 @@ namespace TrickHUD
             );
 
             TrickPopupTime = GetTickCount64();
+            return;
+        }
+
+        if (IsNear(referenceX, 960.0f, 12.0f) &&
+            IsNear(referenceY, 858.214f, 12.0f))
+        {
+            AddCapturedTrick(text);
+            return;
+        }
+
+        if (IsNear(referenceX, 960.0f, 12.0f) &&
+            IsNear(referenceY, 906.429f, 12.0f))
+        {
+            CaptureComboText(text);
             return;
         }
 
@@ -964,7 +994,9 @@ namespace TrickHUD
 
     constexpr float RING_SIZE = 256.0f;
     constexpr float RING_MARGIN_RIGHT = 28.0f;
-    constexpr float RING_MARGIN_BOTTOM = 65.0f;
+
+    // Raised to leave room for quality and combo points below.
+    constexpr float RING_MARGIN_BOTTOM = 125.0f;
 
     constexpr float TRICK_LINE_GAP = 29.0f;
     constexpr float TRICK_LIST_GAP = 18.0f;
@@ -1595,7 +1627,9 @@ namespace TrickHUD
 
     void QueueTestHUDText()
     {
-        if (!SkateSessionVisible || !HasLastViewport)
+        if (!SkateSessionVisible ||
+            IsPauseMenuActive() ||
+            !HasLastViewport)
             return;
 
         const float viewportWidth =
@@ -1615,6 +1649,15 @@ namespace TrickHUD
         {
             CapturedMultiplier[0] = '\0';
             CapturedMultiplierLastSeen = 0;
+        }
+
+        // Expire combo points so they cannot remain indefinitely.
+        if (CapturedComboPoints[0] != '\0' &&
+            ComboPointsTime != 0 &&
+            now - ComboPointsTime > COMBO_POINTS_DURATION_MS)
+        {
+            CapturedComboPoints[0] = '\0';
+            ComboPointsTime = 0;
         }
 
         const float ringX =
@@ -1729,9 +1772,7 @@ namespace TrickHUD
             }
         }
 
-        // Trick quality: CLEAN / OKAY / SKETCHY / BAIL.
-        // The old CapturedTrickPopup is deliberately not drawn:
-        // it was displaying the same points a second time.
+        // Quality text: separate line directly below the ring.
         if (CapturedTrickQuality[0] != '\0' &&
             TrickQualityTime != 0 &&
             now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
@@ -1749,13 +1790,16 @@ namespace TrickHUD
             );
         }
 
-        // Combo points: displayed only once, below the quality text.
-        if (CapturedComboPoints[0] != '\0')
+        // Combo points: separate line below quality.
+        // The text is automatically cleared after 1200 ms.
+        if (CapturedComboPoints[0] != '\0' &&
+            ComboPointsTime != 0 &&
+            now - ComboPointsTime <= COMBO_POINTS_DURATION_MS)
         {
             QueueNativeText(
                 CapturedComboPoints,
                 ringCenterX,
-                ringBottomY + 48.0f * hudScaleY,
+                ringBottomY + 42.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.84f,
@@ -1776,7 +1820,9 @@ namespace TrickHUD
         float y,
         const char* text)
     {
-        if (!WritingOwnText && SkateSessionVisible)
+        if (!WritingOwnText &&
+            SkateSessionVisible &&
+            !IsPauseMenuActive())
         {
             LogProcessCurrentString(print, x, y, text);
 
@@ -1847,7 +1893,9 @@ namespace TrickHUD
 
     void DrawTestHUD(IDirect3DDevice9* device)
     {
-        if (!device || !SkateSessionVisible)
+        if (!device ||
+            !SkateSessionVisible ||
+            IsPauseMenuActive())
             return;
 
         D3DVIEWPORT9 viewport{};

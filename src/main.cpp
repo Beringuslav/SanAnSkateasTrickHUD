@@ -130,7 +130,30 @@ namespace TrickHUD
     // Session state
     // --------------------------------------------------------
 
+    // Controller activation (L3 + R3) and keyboard fallback (K) are independent.
     bool SkateSessionVisible = false;
+    bool KeyboardHudOverride = false;
+
+    bool IsHudRequested()
+    {
+        return SkateSessionVisible || KeyboardHudOverride;
+    }
+
+    ULONGLONG LastSkateHudActivity = 0;
+    constexpr ULONGLONG SKATEBOARD_ACTIVITY_TIMEOUT_MS = 1800;
+
+    void MarkSkateboardHudActivity()
+    {
+        LastSkateHudActivity = GetTickCount64();
+    }
+
+    bool IsSkateboardDetected()
+    {
+        return LastSkateHudActivity != 0 &&
+            GetTickCount64() - LastSkateHudActivity <=
+            SKATEBOARD_ACTIVITY_TIMEOUT_MS;
+    }
+
     thread_local bool DrawingOwnHUD = false;
     thread_local bool WritingOwnText = false;
 
@@ -212,7 +235,7 @@ namespace TrickHUD
         const void* data,
         UINT stride)
     {
-        if (!SkateSessionVisible ||
+        if (!IsHudRequested() ||
             IsGamePaused() ||
             DrawingOwnHUD ||
             !data ||
@@ -691,6 +714,7 @@ namespace TrickHUD
         CapturedMultiplier[0] = '\0';
 
         CapturedMultiplierLastSeen = 0;
+        LastSkateHudActivity = 0;
 
         CapturedTrickPopup[0] = '\0';
         CapturedTrickQuality[0] = '\0';
@@ -907,6 +931,7 @@ namespace TrickHUD
             referenceY <= 1000.0f)
         {
             CaptureQuality("BAIL");
+            MarkSkateboardHudActivity();
             return true;
         }
 
@@ -914,7 +939,10 @@ namespace TrickHUD
         {
             if (IsNear(referenceY, 231.429f, 10.0f) &&
                 _stricmp(text, "SCORE") == 0)
+            {
+                MarkSkateboardHudActivity();
                 return true;
+            }
 
             if (IsNear(referenceY, 258.911f, 10.0f))
             {
@@ -927,6 +955,7 @@ namespace TrickHUD
                     );
                 }
 
+                MarkSkateboardHudActivity();
                 return true;
             }
         }
@@ -935,6 +964,7 @@ namespace TrickHUD
             IsNear(referenceY, 858.214f, 12.0f))
         {
             AddCapturedTrick(text);
+            MarkSkateboardHudActivity();
             return true;
         }
 
@@ -942,6 +972,7 @@ namespace TrickHUD
             IsNear(referenceY, 906.429f, 12.0f))
         {
             CaptureComboText(text);
+            MarkSkateboardHudActivity();
             return true;
         }
 
@@ -957,6 +988,7 @@ namespace TrickHUD
             );
 
             TrickPopupTime = GetTickCount64();
+            MarkSkateboardHudActivity();
             return true;
         }
 
@@ -967,18 +999,21 @@ namespace TrickHUD
             if (_stricmp(text, "Clean") == 0)
             {
                 CaptureQuality("Clean");
+                MarkSkateboardHudActivity();
                 return true;
             }
 
             if (_stricmp(text, "Okay") == 0)
             {
                 CaptureQuality("Okay");
+                MarkSkateboardHudActivity();
                 return true;
             }
 
             if (_stricmp(text, "Sketchy") == 0)
             {
                 CaptureQuality("Sketchy");
+                MarkSkateboardHudActivity();
                 return true;
             }
         }
@@ -1690,7 +1725,8 @@ namespace TrickHUD
 
     void QueueTestHUDText()
     {
-        if (!SkateSessionVisible || !HasLastViewport)
+        if (!IsHudRequested() || !IsSkateboardDetected() ||
+            !HasLastViewport)
             return;
 
         const float viewportWidth =
@@ -1825,8 +1861,6 @@ namespace TrickHUD
         }
 
         // Trick quality: CLEAN / OKAY / SKETCHY / BAIL.
-        // The old CapturedTrickPopup is deliberately not drawn:
-        // it was displaying the same points a second time.
         if (CapturedTrickQuality[0] != '\0' &&
             TrickQualityTime != 0 &&
             now - TrickQualityTime <= TRICK_QUALITY_DURATION_MS)
@@ -1844,13 +1878,49 @@ namespace TrickHUD
             );
         }
 
+        // Trick points below CLEAN / OKAY / SKETCHY / BAIL.
+        // Their alpha fades smoothly instead of leaving the number visible.
+        if (CapturedTrickPopup[0] != '\0' && TrickPopupTime != 0)
+        {
+            const ULONGLONG popupAge = now - TrickPopupTime;
+
+            if (popupAge <= TRICK_POPUP_DURATION_MS)
+            {
+                const float fade =
+                    1.0f - static_cast<float>(popupAge) /
+                    static_cast<float>(TRICK_POPUP_DURATION_MS);
+
+                CRGBA popupColor = COLOR_WHITE;
+                popupColor.a = static_cast<unsigned char>(
+                    (std::clamp)(fade, 0.0f, 1.0f) * 255.0f
+                );
+
+                QueueNativeText(
+                    CapturedTrickPopup,
+                    ringCenterX,
+                    ringBottomY + 2.0f * hudScaleY,
+                    viewportWidth,
+                    viewportHeight,
+                    0.62f,
+                    1.25f,
+                    popupColor,
+                    true
+                );
+            }
+            else
+            {
+                CapturedTrickPopup[0] = '\0';
+                TrickPopupTime = 0;
+            }
+        }
+
         // Combo points: displayed only once, below the quality text.
         if (CapturedComboPoints[0] != '\0')
         {
             QueueNativeText(
                 CapturedComboPoints,
                 ringCenterX,
-                ringBottomY + 8.0f * hudScaleY,
+                ringBottomY + 27.0f * hudScaleY,
                 viewportWidth,
                 viewportHeight,
                 0.84f,
@@ -1871,7 +1941,7 @@ namespace TrickHUD
         float y,
         const char* text)
     {
-        if (!WritingOwnText && SkateSessionVisible && !IsGamePaused())
+        if (!WritingOwnText && IsHudRequested() && !IsGamePaused())
         {
             LogProcessCurrentString(print, x, y, text);
 
@@ -1951,7 +2021,8 @@ namespace TrickHUD
 
     void DrawTestHUD(IDirect3DDevice9* device)
     {
-        if (!device || !SkateSessionVisible || IsGamePaused())
+        if (!device || !IsHudRequested() ||
+            !IsSkateboardDetected() || IsGamePaused())
             return;
 
         D3DVIEWPORT9 viewport{};
@@ -2028,7 +2099,9 @@ namespace TrickHUD
     XInputGetStateFunction XInputGetStateProc = nullptr;
 
     bool InputWasForeground = false;
+    bool KeyboardToggleWasDown = false;
 
+    constexpr int HUD_TOGGLE_VIRTUAL_KEY = 'K';
     constexpr ULONGLONG STICK_COMBO_WINDOW_MS = 100;
 
     struct ControllerInputState
@@ -2100,6 +2173,9 @@ namespace TrickHUD
 
     void SynchronizeInputStates()
     {
+        KeyboardToggleWasDown =
+            (GetAsyncKeyState(HUD_TOGGLE_VIRTUAL_KEY) & 0x8000) != 0;
+
         for (DWORD i = 0; i < ControllerStates.size(); ++i)
         {
             ControllerInputState& controller = ControllerStates[i];
@@ -2205,29 +2281,65 @@ namespace TrickHUD
     void ResetInputStates()
     {
         ControllerStates = {};
+        KeyboardToggleWasDown = false;
     }
 
-    void ToggleSkateSession()
+    void HandleHudActivationTransition(bool wasEnabled)
     {
-        SkateSessionVisible = !SkateSessionVisible;
+        const bool enabledNow = IsHudRequested();
 
-        if (SkateSessionVisible)
+        if (wasEnabled == enabledNow)
+            return;
+
+        if (enabledNow)
         {
             ResetCapturedHudText();
+            LastSkateHudActivity = 0;
             BeginDebugSession();
 
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Skate session ON.\n"
+                L"[SanAnSkateasTrickHUD] Custom HUD enabled.\\n"
             );
         }
         else
         {
+            LastSkateHudActivity = 0;
             EndDebugSession();
 
             OutputDebugStringW(
-                L"[SanAnSkateasTrickHUD] Skate session OFF.\n"
+                L"[SanAnSkateasTrickHUD] Custom HUD disabled.\\n"
             );
         }
+    }
+
+    void ToggleSkateSession()
+    {
+        const bool wasEnabled = IsHudRequested();
+        SkateSessionVisible = !SkateSessionVisible;
+        HandleHudActivationTransition(wasEnabled);
+    }
+
+    void ToggleKeyboardHud()
+    {
+        const bool wasEnabled = IsHudRequested();
+        KeyboardHudOverride = !KeyboardHudOverride;
+        HandleHudActivationTransition(wasEnabled);
+
+        OutputDebugStringW(
+            KeyboardHudOverride
+                ? L"[SanAnSkateasTrickHUD] Keyboard K override ON.\\n"
+                : L"[SanAnSkateasTrickHUD] Keyboard K override OFF.\\n"
+        );
+    }
+
+    bool PollKeyboardToggle()
+    {
+        const bool keyDown =
+            (GetAsyncKeyState(HUD_TOGGLE_VIRTUAL_KEY) & 0x8000) != 0;
+
+        const bool keyPressed = keyDown && !KeyboardToggleWasDown;
+        KeyboardToggleWasDown = keyDown;
+        return keyPressed;
     }
 
     void UpdateSkateSession()
@@ -2260,6 +2372,9 @@ namespace TrickHUD
             SynchronizeInputStates();
             return;
         }
+
+        if (PollKeyboardToggle())
+            ToggleKeyboardHud();
 
         if (PollControllerToggle())
             ToggleSkateSession();

@@ -96,3 +96,9 @@ The goal is to provide a more compact and visually consistent trick HUD without 
 ## Disclaimer
 
 This is an unofficial community-made companion plugin. It is not affiliated with or endorsed by the creators of Grand Theft Auto: San Andreas or GTA San AnSkateas.
+
+<img width="1920" height="1080" alt="Zrzut ekranu 2026-11-29 190914" src="https://github.com/user-attachments/assets/8c911b1d-e318-412d-a41b-3af77309d07d" />
+<img width="1920" height="1080" alt="Zrzut ekranu 2026-11-29 190753" src="https://github.com/user-attachments/assets/a3b515f3-5ffe-4a00-a266-7e3b37959cb2" />
+<img width="1920" height="1080" alt="Zrzut ekranu 2026-11-29 190738" src="https://github.com/user-attachments/assets/689abaea-2547-47b3-9a8d-40b9942b2f3a" />
+<img width="1920" height="1080" alt="Zrzut ekranu 2026-11-29 190708" src="https://github.com/user-attachments/assets/e31adf9b-6e54-4efe-a827-a00b373114ef" />
+
